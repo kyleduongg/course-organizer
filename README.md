@@ -78,9 +78,11 @@ Bare e1/e2 require practice, solution, or exam context; bare solutions are Unkno
 Numbers must follow a material marker; copy and revision suffixes are not used.
 
 Completeness requires exactly one course, a recognized category, an extension,
+an allowlisted academic extension,
 and a number for lectures, transcripts, homework, or exams (including practice
-and solutions). Other categories can be complete without numbers. Unknown
-extensions are retained without validating contents. Missing or conflicting
+and solutions). Other categories can be complete without numbers. Unsupported
+extensions remain inspectable but make the classification incomplete. No contents
+are validated. Missing or conflicting
 numbers require review. Unusual abbreviations and naming conventions may remain
 Unknown. Completeness is only eligibility for future organization; this command
 performs no organization.
@@ -98,3 +100,58 @@ git diff --check
 Tests override the configuration path with a temporary file and do not change
 home-directory configuration. No dependencies beyond the existing project tools
 are required for configuration management.
+
+## Read-only destination preview
+
+```bash
+uv run course-organizer preview "DSC140A-Lecture8 (1).pdf"
+uv run course-organizer preview "DSC190_Final_Project.md"
+```
+
+Preview reads configuration and classifies the supplied basename; the file need
+not exist. It shows the standardized filename and relative and absolute proposed
+destinations. It creates no directories and never moves, renames, deletes, or
+opens academic files. For isolated manual verification, use the temporary
+`COURSE_ORGANIZER_CONFIG` subshell above and run preview before removing the course.
+
+All destinations start with `<destination>/<quarter>/<course>/`. Numbers have at
+least two digits, and original extensions are lowercase. Conventions are:
+
+| Material | Path below quarter/course |
+| --- | --- |
+| Lecture slides | `Lectures/Lecture08/slides.pdf` |
+| Lecture transcript | `Lectures/Lecture08/transcript.txt` |
+| Homework | `Homework/Homework03/homework.pdf` |
+| Homework solutions | `Homework/Homework03/solutions.pdf` |
+| Practice exam | `Exams/Exam02/practice.pdf` |
+| Exam solutions | `Exams/Exam02/solutions.pdf` |
+| Numbered exam | `Exams/Exam02/exam.pdf` |
+| Lecture flashcards | `Flashcards/Lecture22.md` |
+| Other flashcards | `Flashcards/<meaningful-name>.<extension>` |
+| Project | `Projects/Final_Project.md` |
+| Textbook | `Textbooks/<meaningful-name>.<extension>` |
+| Study guide / cheat sheet | `StudyGuides/<meaningful-name>.<extension>` |
+| Syllabus | `Syllabus/syllabus.pdf` |
+
+Named materials retain their original stem, including revision/copy suffixes,
+with a leading course code removed. Whitespace becomes underscores; Windows
+reserved characters and control characters become underscores. Edge spaces,
+dots, and underscores are trimmed, empty names become `material`, and reserved
+Windows device names are prefixed with an underscore. Input paths support both
+Windows and Linux separators. Generated paths are checked for containment,
+including existing symlinks, without creating directories.
+
+The conservative extension allowlist is `.pdf`, `.txt`, `.md`, `.doc`, `.docx`,
+`.ppt`, `.pptx`, `.odt`, `.odp`, `.rtf`, `.tex`, `.epub`, `.ipynb`, `.csv`, `.xls`,
+`.xlsx`, and `.ods`. Archives, executables, scripts, images, and other extensions
+require review. Extension eligibility does not validate file contents.
+
+Incomplete, unknown, or ambiguous classifications receive no destination. Missing
+course codes and required numbers are never invented. Unnumbered named materials
+retain meaningful names instead of sharing a generic filename. The naming result
+retains the full original classification, including revision information.
+
+Collisions and revision handling belong to a later phase. Multiple files can
+propose the same destination; this does not imply duplicates or authorize an
+overwrite. Scanning, movement, duplicate detection, collision resolution, homework
+version management, and undo are not implemented.

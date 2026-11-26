@@ -40,6 +40,29 @@ class ClassificationResult:
     explanation: str | None
 
 
+# Conservative automatic-organization eligibility, not content validation.
+ACADEMIC_EXTENSIONS = frozenset(
+    {
+        ".pdf",
+        ".txt",
+        ".md",
+        ".doc",
+        ".docx",
+        ".ppt",
+        ".pptx",
+        ".odt",
+        ".odp",
+        ".rtf",
+        ".tex",
+        ".epub",
+        ".ipynb",
+        ".csv",
+        ".xls",
+        ".xlsx",
+        ".ods",
+    }
+)
+
 # Letters cannot continue a keyword; digits may immediately follow it.
 LECTURE = r"(?:lecture|lec|slides?)"
 HOMEWORK = r"(?:homework|hw|assignments?|problem\s+sets?|ps)"
@@ -157,6 +180,8 @@ def classify(filename: str | Path, courses: Iterable[str]) -> ClassificationResu
         reasons.append("Material number is missing or ambiguous.")
     if not extension:
         reasons.append("File extension is missing.")
+    elif extension not in ACADEMIC_EXTENSIONS:
+        reasons.append(f"Unsupported academic file extension: {extension}.")
     return ClassificationResult(
         original,
         course,

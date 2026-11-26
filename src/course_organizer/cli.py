@@ -188,3 +188,41 @@ def classify(
     ]:
         table.add_row(label, value)
     Console().print(table)
+
+
+@app.command()
+def preview(
+    filename: Annotated[str, typer.Argument(help="Filename or path; need not exist.")],
+) -> None:
+    """Preview a standardized destination without modifying files."""
+    from course_organizer.classifier import classify as classify_filename
+    from course_organizer.naming import generate_destination
+
+    config = require_config()
+    classification = classify_filename(filename, config.courses)
+    result = generate_destination(classification, config)
+    table = Table(title="Destination Preview")
+    table.add_column("Field")
+    table.add_column("Value", overflow="fold")
+    for label, value in [
+        ("Original filename", result.original_filename),
+        ("Course", classification.course_code or "None"),
+        ("Material type", classification.material_type.value),
+        ("Standardized filename", result.standardized_filename or "Unavailable"),
+        (
+            "Relative destination",
+            str(result.relative_destination) if result.generated else "Unavailable",
+        ),
+        (
+            "Proposed destination",
+            str(result.absolute_destination) if result.generated else "Unavailable",
+        ),
+        (
+            "Explanation",
+            result.explanation
+            or "Destination proposed; collisions and revisions require later review.",
+        ),
+    ]:
+        table.add_row(label, value)
+    Console().print(table, markup=False)
+    typer.echo("No files have been modified.")
