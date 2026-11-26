@@ -159,3 +159,32 @@ def config_show() -> None:
     table.add_row("Destination", str(config.destination))
     table.add_row("Courses", ", ".join(config.courses) or "No courses registered")
     Console().print(table)
+
+
+@app.command()
+def classify(
+    filename: Annotated[str, typer.Argument(help="Filename or path; need not exist.")],
+) -> None:
+    """Classify a filename without opening or changing academic files."""
+    from course_organizer.classifier import classify as classify_filename
+
+    result = classify_filename(filename, require_config().courses)
+    table = Table(title="Filename Classification")
+    table.add_column("Field")
+    table.add_column("Value", overflow="fold")
+    for label, value in [
+        ("Filename", result.original_filename),
+        ("Course", result.course_code or "None"),
+        ("Material type", result.material_type.value),
+        (
+            "Material number",
+            str(result.material_number)
+            if result.material_number is not None
+            else "None",
+        ),
+        ("Extension", result.extension or "None"),
+        ("Complete", "Yes" if result.complete else "No"),
+        ("Explanation", result.explanation or "Classification complete."),
+    ]:
+        table.add_row(label, value)
+    Console().print(table)

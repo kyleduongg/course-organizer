@@ -157,3 +157,43 @@ def test_invalid_arguments_preserve_config(
     assert result.exit_code == 2
     assert "Invalid value" in result.output
     assert isolated_config.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "filename,expected",
+    [
+        ("DSC140A-Lecture8 (1).pdf", "Lecture slides"),
+        ("/nonexistent/DSC140A_e2_solutions.pdf", "Exam solutions"),
+        ("YSK (1)(2).md", "Unknown"),
+    ],
+)
+def test_classify_read_only(
+    filename: str, expected: str, isolated_config: Path, tmp_path: Path
+) -> None:
+    initialize()
+    runner.invoke(app, ["course", "add", "DSC140A"])
+    original = isolated_config.read_bytes()
+    academic = tmp_path / "DSC140A-Lecture8 (1).pdf"
+    academic.write_bytes(b"synthetic academic content")
+    before = academic.read_bytes()
+    result = runner.invoke(app, ["classify", filename], terminal_width=200)
+    assert result.exit_code == 0, result.output
+    assert expected in result.output
+    assert "Complete" in result.output
+    assert isolated_config.read_bytes() == original
+    assert academic.read_bytes() == before
+
+
+def test_classify_missing_configuration() -> None:
+    result = runner.invoke(app, ["classify", "hw3.pdf"])
+    assert result.exit_code == 1
+    assert "init" in result.output
+
+
+def test_classify_invalid_configuration(isolated_config: Path) -> None:
+    isolated_config.parent.mkdir()
+    isolated_config.write_text("broken")
+    result = runner.invoke(app, ["classify", "hw3.pdf"])
+    assert result.exit_code == 1
+    assert "Cannot load" in result.output
+    assert isolated_config.read_text() == "broken"
