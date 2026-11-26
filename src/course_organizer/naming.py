@@ -1,4 +1,4 @@
-"""Read-only destination proposals. Collisions and revision handling are deferred.
+"""Read-only destination proposals shared by preview and scanning.
 
 The full classification (including original revision/copy suffixes) is retained.
 Equal destinations do not imply duplicate content or permission to overwrite.
@@ -42,12 +42,15 @@ def _safe_stem(value: str) -> str:
     return value
 
 
-def generate_destination(result: ClassificationResult, config: Config) -> NamingResult:
+def generate_destination(
+    result: ClassificationResult, config: Config, *, resolve_symlinks: bool = True
+) -> NamingResult:
     """Generate a deterministic contained path without creating or opening files.
 
     Named categories retain the original stem minus its registered course prefix.
     Unnumbered flashcards retain their name; numbered lecture flashcards use the
-    lecture number. Path resolution checks existing symlinks without writing.
+    lecture number. The scanner requests lexical paths so it can inspect
+    destination entries themselves, including dangling links.
     """
 
     def unavailable(reason: str) -> NamingResult:
@@ -112,8 +115,11 @@ def generate_destination(result: ClassificationResult, config: Config) -> Naming
         tail = Path(directories[kind], stem + extension)
     relative = Path(quarter, course) / tail
     try:
-        root = config.destination.resolve()
-        absolute = (root / relative).resolve()
+        root = config.destination
+        absolute = root / relative
+        if resolve_symlinks:
+            root = root.resolve()
+            absolute = absolute.resolve()
         if not absolute.is_relative_to(root):
             return unavailable("Destination escapes the configured directory.")
     except (OSError, RuntimeError, ValueError):

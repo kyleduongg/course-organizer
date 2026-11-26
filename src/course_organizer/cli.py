@@ -290,3 +290,70 @@ def preview(
         table.add_row(label, value)
     Console().print(table, markup=False)
     typer.echo("No files have been modified.")
+
+
+@app.command()
+def scan(
+    directory: Annotated[Path, typer.Argument(help="Source directory to scan.")],
+    recursive: Annotated[
+        bool, typer.Option("--recursive", help="Include nested directories.")
+    ] = False,
+    inspect_content: Annotated[
+        bool,
+        typer.Option("--inspect-content", help="Inspect up to three local PDF pages."),
+    ] = False,
+) -> None:
+    """Preview organization for files in a directory."""
+    from rich.text import Text
+
+    from course_organizer.scanner import ScanError, scan_directory
+
+    config = require_config()
+    try:
+        result = scan_directory(
+            directory, config, recursive=recursive, inspect_content=inspect_content
+        )
+    except ScanError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    console = Console()
+    table = Table(title=f"Organization Preview · {config.active_quarter}")
+    for heading in (
+        "Source",
+        "Course",
+        "Material",
+        "Detected by",
+        "Destination",
+        "Status",
+    ):
+        table.add_column(heading, overflow="fold")
+    for entry in result.entries:
+        classification = entry.classification
+        material = ""
+        if classification is not None:
+            material = classification.material_type.value
+            if classification.material_number is not None:
+                material += f" #{classification.material_number}"
+        status = entry.status.value
+        if entry.explanation != "Classification complete.":
+            status += "\n" + entry.explanation
+        values = (
+            entry.source_path.relative_to(result.source_directory).as_posix(),
+            (classification.course_code or "") if classification else "",
+            material,
+            entry.detection_source.value if entry.detection_source else "",
+            entry.relative_destination.as_posix() if entry.relative_destination else "",
+            status,
+        )
+        table.add_row(*(Text(value) for value in values))
+    console.print(table)
+    console.print(Text(f"Destination root: {config.destination}"))
+    typer.echo(f"Files examined: {result.summary.files_examined}")
+    typer.echo(
+        " | ".join(
+            f"{status.value}: {count}"
+            for status, count in result.summary.counts.items()
+        )
+    )
+    typer.echo("No files have been modified.")

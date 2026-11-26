@@ -1,7 +1,8 @@
 # Course Organizer
 
 A Python 3.11 CLI for configuring academic quarters and courses and classifying
-academic filenames, with optional local PDF text detection. Academic files are
+academic filenames, with directory-wide organization previews and optional local PDF
+text detection. Academic files are
 never changed; file movement is not implemented.
 
 ## Usage
@@ -38,7 +39,7 @@ quarter name. `quarter list` shows quarters in calendar order with course counts
 and marks the active one. `quarter set` now switches between existing quarters
 and restores their registrations. To start a quarter, use `quarter new`.
 Courses may be registered in multiple quarters. Course commands, `config show`,
-`classify`, and `preview` all use the active quarter, including during PDF
+`classify`, `preview`, and `scan` all use the active quarter, including during PDF
 inspection. Preview paths start with the active quarter below the destination.
 
 Existing single-quarter settings are loaded as one registered quarter with
@@ -188,10 +189,105 @@ course codes and required numbers are never invented. Unnumbered named materials
 retain meaningful names instead of sharing a generic filename. The naming result
 retains the full original classification, including revision information.
 
-Collisions and revision handling belong to a later phase. Multiple files can
-propose the same destination; this does not imply duplicates or authorize an
-overwrite. Scanning, movement, duplicate detection, collision resolution, homework
-version management, and undo are not implemented.
+Use `scan` to check proposals against each other and the existing destination.
+Equal destinations alone do not establish that files contain the same content.
+
+## Directory scan
+
+```bash
+uv run course-organizer scan /path/to/source
+uv run course-organizer scan /path/to/source --recursive
+uv run course-organizer scan /path/to/source --inspect-content
+uv run course-organizer scan /path/to/source --recursive --inspect-content
+```
+
+The scan lists source-relative paths in deterministic order and shows each
+course, material type and number, detection source, and proposed destination
+relative to the displayed destination root. It uses filename classification and
+only examines files directly in the source directory by default. Use
+`--recursive` to include nested directories and `--inspect-content` to inspect
+local PDFs under the limits below. A failed PDF inspection can still leave a
+complete filename classification with an explanation.
+
+| Status | Meaning |
+| --- | --- |
+| Ready | Complete classification and a safe proposal with no known collision. |
+| Needs review | Evidence is incomplete or ambiguous, such as a missing course or required number. |
+| Unsupported | The file extension is outside the academic allowlist. |
+| Collision | Another scanned file proposes the same destination, or an existing entry occupies it. |
+| Skipped | The path is hidden, excluded, a symbolic link, or a non-regular file. |
+| Error | A path is inaccessible or the proposed destination cannot be checked safely. |
+
+The summary counts eligible regular files examined, including those with
+unsupported extensions or read errors. Status counts also include excluded paths
+and directory errors, so they can add up to more than the number of files examined.
+
+Scans exclude hidden entries, symbolic links, non-regular files, the configured
+destination tree, and application settings. When a configuration override is
+inside a subdirectory of the source, that subdirectory containing the settings
+file is excluded. When the settings file is directly in the source, the file
+itself is excluded. Pick an accessible source directory outside the academic
+destination and the internal `.course-organizer` directory. Source paths that
+pass through symbolic links are rejected.
+
+Collision checks compare destination components case-insensitively, including
+existing entries below the configured destination root. A file, directory, or
+symbolic link at the proposed filename is a collision. A non-directory or
+symbolic-link parent makes the proposal unsafe. All files in a proposed collision
+are flagged. A Ready row is a point-in-time preview for later approval. Scanning
+creates no directories and changes no files or configuration. Interactive
+classification, movement, collision resolution, content hashing, duplicate
+detection, revisions, and undo are deferred.
+
+### Manual scan verification
+
+Run from the repository root in Bash. This uses the synthetic PDF fixture
+generator from the test suite and keeps all files and settings in a temporary
+directory.
+
+```bash
+(
+  set -e
+  scratch=$(mktemp -d)
+  trap 'rm -r -- "$scratch"' EXIT
+  export COURSE_ORGANIZER_CONFIG="$scratch/settings/config.json"
+  co() { uv run course-organizer "$@"; }
+  mkdir -p "$scratch/source/nested"
+
+  co init --quarter fall2026 --destination "$scratch/Academic"
+  co course add DSC140A
+  co course add COGS109
+  printf '%s\n' 'synthetic slides' > "$scratch/source/DSC140A-Lecture8.md"
+  printf '%s\n' 'synthetic alternate slides' > "$scratch/source/DSC140A-Lecture8 (1).md"
+  printf '%s\n' 'unsupported extension' > "$scratch/source/photo.jpg"
+  PYTHONPATH=tests uv run python - "$scratch/source/nested/lec22.pdf" <<'PYTHON'
+import sys
+from pathlib import Path
+
+from test_content import make_pdf
+
+make_pdf(Path(sys.argv[1]), ["COGS 109"])
+PYTHON
+  cp -R "$scratch/source" "$scratch/before"
+  cp "$COURSE_ORGANIZER_CONFIG" "$scratch/config-before.json"
+
+  co scan "$scratch/source"
+  co scan "$scratch/source" --recursive
+  co scan "$scratch/source" --inspect-content
+  co scan "$scratch/source" --recursive --inspect-content
+
+  diff -r "$scratch/before" "$scratch/source"
+  cmp "$scratch/config-before.json" "$COURSE_ORGANIZER_CONFIG"
+  test ! -e "$scratch/Academic"
+)
+```
+
+The default scan examines three files and shows two Collision rows for
+`fall2026/DSC140A/Lectures/Lecture08/slides.md` and one Unsupported row.
+Recursion adds `nested/lec22.pdf`. With both flags and safe PDF opening
+available, that row changes from Needs review to Ready with course `COGS109`
+and detection source `PDF content`. The final checks verify unchanged source
+paths, contents, and settings, and confirm the destination was never created.
 
 ## Local PDF content detection (Phase 6)
 
@@ -229,8 +325,6 @@ closed for content inspection; filename-only operation remains available.
 The size and page limits do not bound decompressed memory or parser runtime.
 Only the first three pages are considered, so later course references are missed.
 A course mention is evidence for a proposal, not proof of document ownership.
-Directory scanning, interactive classification, duplicate/version management,
-movement, and undo remain deferred.
 
 ### Reproducible synthetic verification
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from pypdf import PdfReader
 
 from course_organizer.config import normalize_course
+from course_organizer.filesystem import open_directory_no_follow
 
 MAX_PDF_BYTES = (
     20 * 1024 * 1024
@@ -35,16 +36,8 @@ def _open_pdf(path: Path) -> int:
     if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
         raise OSError("Safe no-follow opening is unavailable")
     absolute = Path(os.path.abspath(path))
-    directory = os.open(absolute.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    directory = open_directory_no_follow(absolute.parent)
     try:
-        for component in absolute.parts[1:-1]:
-            child = os.open(
-                component,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=directory,
-            )
-            os.close(directory)
-            directory = child
         return os.open(
             absolute.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
         )
