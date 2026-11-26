@@ -16,7 +16,10 @@ uv run course-organizer course add DSC140A
 uv run course-organizer course add 'cogs 109'
 uv run course-organizer course list
 uv run course-organizer course remove DSC140A
-uv run course-organizer quarter set winter2027
+uv run course-organizer quarter new winter2027
+uv run course-organizer course add DSC180B
+uv run course-organizer quarter list
+uv run course-organizer quarter set fall2026
 uv run course-organizer config show
 ```
 
@@ -29,25 +32,59 @@ registrations and removal of unregistered courses leave settings unchanged.
 Settings are stored in `~/.course-organizer/config.json`. Set
 `COURSE_ORGANIZER_CONFIG` to use a different JSON file. Destination paths expand
 `~` and are saved as absolute paths; the destination directory is not created.
-Changing quarters preserves the destination and courses. Running `init` again
-requires confirmation and resets the course list. Missing or invalid configuration
-produces an error; invalid files are preserved until explicitly replaced with
-`init`.
+Each quarter has its own course list, and all quarters share one destination.
+`quarter new` creates and activates an empty quarter. It rejects a duplicate
+quarter name. `quarter list` shows quarters in calendar order with course counts
+and marks the active one. `quarter set` now switches between existing quarters
+and restores their registrations. To start a quarter, use `quarter new`.
+Courses may be registered in multiple quarters. Course commands, `config show`,
+`classify`, and `preview` all use the active quarter, including during PDF
+inspection. Preview paths start with the active quarter below the destination.
 
-For an isolated manual check, run this in a subshell:
+Existing single-quarter settings are loaded as one registered quarter with
+the same destination and courses. Read-only commands leave the original file
+byte-for-byte intact. The next configuration change that saves writes schema
+version 2, with an active quarter and a course list for each registered quarter.
+Malformed settings and unsupported versions produce an error and are preserved.
+Running `init` again requires confirmation and replaces all quarters and courses.
+
+### Manual multi-quarter verification
+
+Run from the repository root. This subshell seeds a legacy file in a temporary
+directory and checks that reading it preserves its bytes.
 
 ```bash
 (
+  set -e
   scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
   export COURSE_ORGANIZER_CONFIG="$scratch/config.json"
-  uv run course-organizer init --quarter fall2026 --destination "$scratch/Academic"
-  uv run course-organizer course add 'dsc 140a'
-  uv run course-organizer course list
-  uv run course-organizer quarter set winter2027
-  uv run course-organizer config show
-  uv run course-organizer course remove DSC140A
+  co() { uv run course-organizer "$@"; }
+  printf '{"quarter":"fall2026","destination":"%s/Academic","courses":["DSC140A"]}\n' \
+    "$scratch" > "$COURSE_ORGANIZER_CONFIG"
+  cp "$COURSE_ORGANIZER_CONFIG" "$scratch/legacy.json"
+  co config show
+  cmp "$scratch/legacy.json" "$COURSE_ORGANIZER_CONFIG"
+
+  co quarter new winter2027
+  co course list
+  co course add DSC180B
+  co quarter list
+  co preview DSC180B-Lecture1.pdf
+  co quarter set fall2026
+  co course list
+  co preview DSC140A-Lecture1.pdf
+  cat "$COURSE_ORGANIZER_CONFIG"
+  test ! -e "$scratch/Academic"
 )
 ```
+
+The new Winter quarter starts empty. After adding DSC180B, the quarter table
+shows Fall and Winter in that order, each with one course, and marks Winter
+active. Preview proposes `winter2027/DSC180B/Lectures/Lecture01/slides.pdf`.
+Switching back restores DSC140A and preview proposes
+`fall2026/DSC140A/Lectures/Lecture01/slides.pdf`. The final JSON shows schema
+version 2, both quarters, and Fall active.
 
 ## Filename classification
 
@@ -112,8 +149,7 @@ uv run course-organizer preview "DSC190_Final_Project.md"
 Preview reads configuration and classifies the supplied basename; the file need
 not exist. It shows the standardized filename and relative and absolute proposed
 destinations. It creates no directories and never moves, renames, deletes, or
-opens academic files unless `--inspect-content` is supplied. For isolated manual verification, use the temporary
-`COURSE_ORGANIZER_CONFIG` subshell above and run preview before removing the course.
+opens academic files unless `--inspect-content` is supplied. The multi-quarter verification above previews a lecture in each quarter.
 
 All destinations start with `<destination>/<quarter>/<course>/`. Numbers have at
 least two digits, and original extensions are lowercase. Conventions are:

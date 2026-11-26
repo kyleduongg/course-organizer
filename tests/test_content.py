@@ -224,6 +224,35 @@ def test_cli_content(tmp_path: Path, isolated_config: Path, command: str) -> Non
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("command", ["classify", "preview"])
+def test_pdf_detection_uses_active_quarter(tmp_path: Path, command: str) -> None:
+    runner = CliRunner()
+    path = make_pdf(tmp_path / "lec01.pdf", ["COGS 109 and DSC 180B"])
+    for args in [
+        ["init", "--quarter", "fall2026", "--destination", str(tmp_path / "out")],
+        ["course", "add", "COGS109"],
+        ["quarter", "new", "winter2027"],
+    ]:
+        assert runner.invoke(app, args).exit_code == 0
+    args = [command, str(path), "--inspect-content"]
+    empty = runner.invoke(app, args, terminal_width=220)
+    assert empty.exit_code == 0
+    assert "Unresolved" in empty.output
+    assert runner.invoke(app, ["course", "add", "DSC180B"]).exit_code == 0
+    for quarter, active, inactive in [
+        ("winter2027", "DSC180B", "COGS109"),
+        ("fall2026", "COGS109", "DSC180B"),
+    ]:
+        assert runner.invoke(app, ["quarter", "set", quarter]).exit_code == 0
+        result = runner.invoke(app, args, terminal_width=220)
+        assert result.exit_code == 0
+        assert "PDF content" in result.output
+        assert active in result.output
+        assert inactive not in result.output
+        if command == "preview":
+            assert f"{quarter}/{active}/Lectures/Lecture01/slides.pdf" in result.output
+
+
 def test_image_only_pdf(tmp_path: Path) -> None:
     from pypdf.generic import NumberObject
 

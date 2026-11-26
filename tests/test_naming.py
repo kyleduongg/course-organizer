@@ -105,7 +105,7 @@ def test_defensive_validation(config: Config) -> None:
         replace(result, extension="/escape"),
     ]:
         assert not generate_destination(changed, config).generated
-    config.quarter = "../outside"
+    config.active_quarter = "../outside"
     assert not generate_destination(result, config).generated
 
 

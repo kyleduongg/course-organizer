@@ -1,5 +1,6 @@
 """Tests for the initial command-line interface."""
 
+import json
 from importlib.metadata import version
 from pathlib import Path
 
@@ -101,17 +102,128 @@ def test_change_quarter_and_display() -> None:
     initialize()
     runner.invoke(app, ["course", "add", "DSC140A"])
     before = load_config()
+    assert runner.invoke(app, ["quarter", "new", "winter2027"]).exit_code == 0
+    assert load_config().quarter == "winter2027"
+    assert load_config().courses == []
+    assert runner.invoke(app, ["course", "add", "DSC180B"]).exit_code == 0
+    assert runner.invoke(app, ["quarter", "set", "fall2026"]).exit_code == 0
+    assert load_config().courses == before.courses
     result = runner.invoke(app, ["quarter", "set", "winter2027"])
     assert result.exit_code == 0
     after = load_config()
     assert after.quarter == "winter2027"
     assert after.destination == before.destination
-    assert after.courses == before.courses
+    assert after.courses == ["DSC180B"]
     result = runner.invoke(app, ["config", "show"], terminal_width=200)
     assert result.exit_code == 0
-    for value in ["winter2027", str(before.destination), "DSC140A"]:
+    for value in ["winter2027", str(before.destination), "DSC180B"]:
         assert value in result.output
+    assert "DSC140A" not in result.output
     assert "Usage:" not in result.output
+
+
+def test_quarter_rejections(isolated_config: Path) -> None:
+    initialize()
+    assert runner.invoke(app, ["course", "add", "DSC140A"]).exit_code == 0
+    original = isolated_config.read_bytes()
+    for command, quarter, expected in [
+        ("new", "fall2026", "already exists"),
+        ("set", "winter2027", "quarter new winter2027"),
+    ]:
+        result = runner.invoke(app, ["quarter", command, quarter])
+        assert result.exit_code == 1
+        assert expected in result.output
+        assert isolated_config.read_bytes() == original
+
+
+def test_quarter_list() -> None:
+    initialize()
+    assert runner.invoke(app, ["course", "add", "DSC140A"]).exit_code == 0
+    for quarter in ["fall2027", "summer2027", "winter2027", "spring2027"]:
+        assert runner.invoke(app, ["quarter", "new", quarter]).exit_code == 0
+    result = runner.invoke(app, ["quarter", "list"])
+    assert result.exit_code == 0
+    rows = [
+        [cell.strip() for cell in line.strip("│").split("│")]
+        for line in result.output.splitlines()
+        if line.startswith("│") and "202" in line
+    ]
+    assert rows == [
+        ["fall2026", "1", ""],
+        ["winter2027", "0", ""],
+        ["spring2027", "0", "Active"],
+        ["summer2027", "0", ""],
+        ["fall2027", "0", ""],
+    ]
+
+
+def test_legacy_persisted_after_course_add(
+    isolated_config: Path, tmp_path: Path
+) -> None:
+    isolated_config.parent.mkdir()
+    original = json.dumps(
+        {"quarter": "fall2026", "destination": str(tmp_path), "courses": ["DSC140A"]}
+    ).encode()
+    isolated_config.write_bytes(original)
+    for args in [["config", "show"], ["quarter", "list"], ["course", "add", "DSC140A"]]:
+        assert runner.invoke(app, args).exit_code == 0
+        assert isolated_config.read_bytes() == original
+    assert runner.invoke(app, ["course", "add", "COGS109"]).exit_code == 0
+    assert json.loads(isolated_config.read_bytes()) == {
+        "schema_version": 2,
+        "active_quarter": "fall2026",
+        "destination": str(tmp_path),
+        "quarters": {"fall2026": {"courses": ["DSC140A", "COGS109"]}},
+    }
+
+
+def test_course_changes_are_local_to_active_quarter() -> None:
+    initialize()
+    for args in [
+        ["course", "add", "DSC140A"],
+        ["quarter", "new", "winter2027"],
+        ["course", "add", "DSC140A"],
+        ["course", "add", "DSC180B"],
+    ]:
+        assert runner.invoke(app, args).exit_code == 0
+    assert load_config().quarters == {
+        "fall2026": ["DSC140A"],
+        "winter2027": ["DSC140A", "DSC180B"],
+    }
+    assert runner.invoke(app, ["course", "remove", "DSC140A"]).exit_code == 0
+    assert runner.invoke(app, ["course", "list"]).output.splitlines() == ["DSC180B"]
+    assert runner.invoke(app, ["quarter", "set", "fall2026"]).exit_code == 0
+    assert runner.invoke(app, ["course", "list"]).output.splitlines() == ["DSC140A"]
+
+
+def test_active_quarter_filename_classification_and_preview() -> None:
+    initialize()
+    for args in [
+        ["course", "add", "DSC140A"],
+        ["quarter", "new", "winter2027"],
+        ["course", "add", "DSC180B"],
+    ]:
+        assert runner.invoke(app, args).exit_code == 0
+    for quarter, active, inactive in [
+        ("winter2027", "DSC180B", "DSC140A"),
+        ("fall2026", "DSC140A", "DSC180B"),
+    ]:
+        assert runner.invoke(app, ["quarter", "set", quarter]).exit_code == 0
+        result = runner.invoke(app, ["classify", f"{active}-{inactive}-Lecture1.pdf"])
+        assert result.exit_code == 0
+        assert any(
+            row.split("│")[2].strip() == active
+            for row in result.output.splitlines()
+            if "│ Course " in row
+        )
+        result = runner.invoke(
+            app, ["preview", f"{active}-Lecture1.pdf"], terminal_width=200
+        )
+        assert result.exit_code == 0
+        assert f"{quarter}/{active}/Lectures/Lecture01/slides.pdf" in result.output
+        result = runner.invoke(app, ["preview", f"{inactive}-Lecture1.pdf"])
+        assert result.exit_code == 0
+        assert "Unavailable" in result.output
 
 
 @pytest.mark.parametrize(
@@ -121,6 +233,8 @@ def test_change_quarter_and_display() -> None:
         ["course", "add", "DSC140A"],
         ["course", "remove", "DSC140A"],
         ["quarter", "set", "winter2027"],
+        ["quarter", "new", "winter2027"],
+        ["quarter", "list"],
         ["config", "show"],
     ],
 )
@@ -144,6 +258,7 @@ def test_malformed_configuration(isolated_config: Path) -> None:
     [
         ["init", "--quarter", "autumn2026", "--destination", "~/Academic"],
         ["quarter", "set", "fall26"],
+        ["quarter", "new", "fall26"],
         ["course", "add", "DSC"],
         ["course", "remove", "140A"],
     ],

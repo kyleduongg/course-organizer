@@ -21,7 +21,12 @@ def test_creation_and_persistence(tmp_path: Path, isolated_config: Path) -> None
     save_config(config)
     assert isolated_config.is_file()
     assert load_config() == config
-    assert json.loads(isolated_config.read_text())["courses"] == ["DSC140A", "COGS109"]
+    assert json.loads(isolated_config.read_text()) == {
+        "schema_version": 2,
+        "active_quarter": "fall2026",
+        "destination": str(tmp_path / "Academic"),
+        "quarters": {"fall2026": {"courses": ["DSC140A", "COGS109"]}},
+    }
     assert not config.destination.exists()
 
 
@@ -36,7 +41,11 @@ def test_load_existing(isolated_config: Path, tmp_path: Path) -> None:
             }
         )
     )
-    assert load_config() == Config("winter2027", tmp_path, ["MATH18"])
+    original = isolated_config.read_bytes()
+    config = load_config()
+    assert config == Config("winter2027", tmp_path, ["MATH18"])
+    assert config.quarters == {"winter2027": ["MATH18"]}
+    assert isolated_config.read_bytes() == original
 
 
 def test_missing() -> None:
@@ -48,6 +57,7 @@ def test_missing() -> None:
     "contents",
     [
         "not json",
+        '{"quarter":"fall2026","quarter":"winter2027","destination":"/tmp","courses":[]}',
         "[]",
         "null",
         "{}",
@@ -119,3 +129,68 @@ def test_io_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         load_config()
     with pytest.raises(ConfigError, match="Cannot save"):
         save_config(Config("fall2026", tmp_path))
+
+
+def test_independent_course_lists(tmp_path: Path) -> None:
+    courses = ["DSC140A"]
+    config = Config(
+        "fall2026", tmp_path, quarters={"fall2026": courses, "winter2027": courses}
+    )
+    config.courses.append("COGS109")
+    assert config.quarters["winter2027"] == courses == ["DSC140A"]
+    save_config(config)
+    assert load_config() == config
+
+
+@pytest.mark.parametrize("version", [1, 3, "2", 2.0, True, None])
+def test_unsupported_schema(version: object, isolated_config: Path) -> None:
+    isolated_config.parent.mkdir()
+    original = json.dumps({"schema_version": version}).encode()
+    isolated_config.write_bytes(original)
+    with pytest.raises(ConfigError, match="Unsupported schema version"):
+        load_config()
+    assert isolated_config.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"quarters": []},
+        {"quarters": {}},
+        {"active_quarter": "winter2027"},
+        {"active_quarter": None},
+        {"destination": ""},
+        {"quarters": {"fall2026": []}},
+        {"quarters": {"fall2026": {}}},
+        {"quarters": {"fall2026": {"courses": [1]}}},
+        {"quarters": {"fall2026": {"courses": []}, "autumn2026": {"courses": []}}},
+        {"quarters": {"fall2026": {"courses": []}, "winter2027": {"courses": ["DSC"]}}},
+        {"courses": ["DSC140A"]},
+    ],
+)
+def test_invalid_v2(overrides: dict[str, object], isolated_config: Path) -> None:
+    data = {
+        "schema_version": 2,
+        "active_quarter": "fall2026",
+        "destination": str(isolated_config.parent / "Academic"),
+        "quarters": {"fall2026": {"courses": []}},
+        **overrides,
+    }
+    isolated_config.parent.mkdir()
+    original = json.dumps(data).encode()
+    isolated_config.write_bytes(original)
+    with pytest.raises(ConfigError, match="Cannot load"):
+        load_config()
+    assert isolated_config.read_bytes() == original
+
+
+def test_invalid_save_preserves_previous_config(
+    tmp_path: Path, isolated_config: Path
+) -> None:
+    config = Config("fall2026", tmp_path)
+    save_config(config)
+    original = isolated_config.read_bytes()
+    config.active_quarter = "winter2027"
+    with pytest.raises(ConfigError, match="Active quarter must be registered"):
+        save_config(config)
+    assert isolated_config.read_bytes() == original

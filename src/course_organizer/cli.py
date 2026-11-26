@@ -14,6 +14,7 @@ from course_organizer.config import (
     config_path,
     load_config,
     normalize_course,
+    quarter_sort_key,
     save_config,
     validate_quarter,
 )
@@ -96,7 +97,8 @@ def init(
     config = Config(quarter, destination)
     if config_path().exists():
         typer.confirm(
-            "Configuration exists. Replace it and reset registered courses?", abort=True
+            "Configuration exists. Replace it and reset all quarters and courses?",
+            abort=True,
         )
     persist(config)
     typer.echo("Configuration saved.")
@@ -137,13 +139,53 @@ def course_remove(
     typer.echo(f"Removed {code}.")
 
 
+@quarter_app.command("new")
+def quarter_new(
+    quarter: Annotated[str, typer.Argument(callback=quarter_argument)],
+) -> None:
+    """Create and activate a quarter with no registered courses."""
+    config = require_config()
+    if quarter in config.quarters:
+        typer.echo(
+            f"Error: {quarter} already exists. Use 'quarter set {quarter}'.", err=True
+        )
+        raise typer.Exit(1)
+    config.quarters[quarter] = []
+    config.active_quarter = quarter
+    persist(config)
+    typer.echo(f"Created and activated {quarter}.")
+
+
+@quarter_app.command("list")
+def quarter_list() -> None:
+    """List quarters chronologically with course counts."""
+    config = require_config()
+    table = Table(title="Academic Quarters")
+    table.add_column("Quarter")
+    table.add_column("Courses", justify="right")
+    table.add_column("Status")
+    for quarter in sorted(config.quarters, key=quarter_sort_key):
+        table.add_row(
+            quarter,
+            str(len(config.quarters[quarter])),
+            "Active" if quarter == config.active_quarter else "",
+        )
+    Console().print(table)
+
+
 @quarter_app.command("set")
 def quarter_set(
     quarter: Annotated[str, typer.Argument(callback=quarter_argument)],
 ) -> None:
-    """Change the quarter while preserving other settings."""
+    """Switch to an existing quarter."""
     config = require_config()
-    config.quarter = quarter
+    if quarter not in config.quarters:
+        typer.echo(
+            f"Error: {quarter} is not registered. Run 'course-organizer quarter new {quarter}'.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    config.active_quarter = quarter
     persist(config)
     typer.echo(f"Active quarter set to {quarter}.")
 
