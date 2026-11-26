@@ -3,7 +3,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Virtual environment
+# Virtual environments
 .venv/
 
 # Development caches
@@ -15,7 +15,7 @@ __pycache__/
 build/
 dist/
 
-# Application data
+# Local application data
 .course-organizer/
 
 # Environment variables
