@@ -164,11 +164,18 @@ def config_show() -> None:
 @app.command()
 def classify(
     filename: Annotated[str, typer.Argument(help="Filename or path; need not exist.")],
+    inspect_content: Annotated[
+        bool,
+        typer.Option("--inspect-content", help="Inspect up to three local PDF pages."),
+    ] = False,
 ) -> None:
-    """Classify a filename without opening or changing academic files."""
-    from course_organizer.classifier import classify as classify_filename
+    """Classify a filename with optional local PDF inspection; never change files."""
+    from course_organizer.file_classifier import classify_file
 
-    result = classify_filename(filename, require_config().courses)
+    detected = classify_file(
+        filename, require_config().courses, inspect_content=inspect_content
+    )
+    result = detected.classification
     table = Table(title="Filename Classification")
     table.add_column("Field")
     table.add_column("Value", overflow="fold")
@@ -184,22 +191,29 @@ def classify(
         ),
         ("Extension", result.extension or "None"),
         ("Complete", "Yes" if result.complete else "No"),
-        ("Explanation", result.explanation or "Classification complete."),
+        ("Detection source", detected.detection_source.value),
+        ("Explanation", detected.explanation),
     ]:
         table.add_row(label, value)
-    Console().print(table)
+    Console().print(table, markup=False)
+    typer.echo("No files have been modified.")
 
 
 @app.command()
 def preview(
     filename: Annotated[str, typer.Argument(help="Filename or path; need not exist.")],
+    inspect_content: Annotated[
+        bool,
+        typer.Option("--inspect-content", help="Inspect up to three local PDF pages."),
+    ] = False,
 ) -> None:
     """Preview a standardized destination without modifying files."""
-    from course_organizer.classifier import classify as classify_filename
+    from course_organizer.file_classifier import classify_file
     from course_organizer.naming import generate_destination
 
     config = require_config()
-    classification = classify_filename(filename, config.courses)
+    detected = classify_file(filename, config.courses, inspect_content=inspect_content)
+    classification = detected.classification
     result = generate_destination(classification, config)
     table = Table(title="Destination Preview")
     table.add_column("Field")
@@ -208,6 +222,14 @@ def preview(
         ("Original filename", result.original_filename),
         ("Course", classification.course_code or "None"),
         ("Material type", classification.material_type.value),
+        (
+            "Material number",
+            str(classification.material_number)
+            if classification.material_number is not None
+            else "None",
+        ),
+        ("Detection source", detected.detection_source.value),
+        ("Detection explanation", detected.explanation),
         ("Standardized filename", result.standardized_filename or "Unavailable"),
         (
             "Relative destination",

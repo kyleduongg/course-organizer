@@ -1,8 +1,8 @@
 # Course Organizer
 
 A Python 3.11 CLI for configuring academic quarters and courses and classifying
-academic filenames. Academic files are never opened or changed; file movement is
-not implemented.
+academic filenames, with optional local PDF text detection. Academic files are
+never changed; file movement is not implemented.
 
 ## Usage
 
@@ -60,7 +60,8 @@ uv run course-organizer classify "IMG_1234.jpg"
 ```
 
 The command accepts a filename or path even when it does not exist. It reads only
-configuration and uses the basename, never academic contents. A Rich table shows
+configuration and uses the basename by default. With `--inspect-content`, it also
+reads PDF text as described below. A Rich table shows
 the original filename, registered course, material category, number, lowercase
 extension, completeness, and an explanation when incomplete. It does not scan,
 move, rename, delete, or modify academic files.
@@ -111,7 +112,7 @@ uv run course-organizer preview "DSC190_Final_Project.md"
 Preview reads configuration and classifies the supplied basename; the file need
 not exist. It shows the standardized filename and relative and absolute proposed
 destinations. It creates no directories and never moves, renames, deletes, or
-opens academic files. For isolated manual verification, use the temporary
+opens academic files unless `--inspect-content` is supplied. For isolated manual verification, use the temporary
 `COURSE_ORGANIZER_CONFIG` subshell above and run preview before removing the course.
 
 All destinations start with `<destination>/<quarter>/<course>/`. Numbers have at
@@ -155,3 +156,88 @@ Collisions and revision handling belong to a later phase. Multiple files can
 propose the same destination; this does not imply duplicates or authorize an
 overwrite. Scanning, movement, duplicate detection, collision resolution, homework
 version management, and undo are not implemented.
+
+## Local PDF content detection (Phase 6)
+
+```bash
+uv run course-organizer classify /tmp/demo/lec22.pdf --inspect-content
+uv run course-organizer preview /tmp/demo/lec22.pdf --inspect-content
+```
+
+Inspection is explicitly opt-in. Without the flag, filename-only behavior remains
+unchanged and paths need not exist. With it, pypdf extracts text from at most the
+first three pages, matching only registered courses, case-insensitively. Formats
+include `COGS109`, `COGS 109`, `COGS-109`, `DSC140A`, `DSC 140A`, `DSC 140 A`,
+and `PSY 111`. Conservative boundaries reject partial codes. Repeated mentions of
+one course count once. Multiple registered courses, ambiguous filenames, and
+filename/content conflicts require manual review and produce no destination.
+A filename course remains usable if PDF extraction fails; failures never supply
+a guessed course. Material category, number, original name, and extension still
+come from the filename. All existing completeness requirements still apply.
+
+Tables show detection source (`Filename`, `PDF content`, `Unresolved`, or
+`Ambiguous`) and explanations, including unsuccessful inspection. Both commands
+are read-only and state that no files have been modified.
+
+All processing stays local: no AI APIs, network services, or OCR. Extracted text
+is transient, is not returned or saved, and parser diagnostics are suppressed
+during inspection to avoid leaking document text. No academic files or settings
+are changed. Missing, inaccessible, corrupted, empty, encrypted, or textless PDFs
+are handled without assigning a course from failed extraction. Scanned/image-only
+PDFs need an existing text layer; there is no OCR fallback.
+
+A conservative **20 MiB** input-size limit is checked on the opened regular file
+before parsing. Symlinks in the source or its parent components are rejected using
+descriptor-relative no-follow opens. Platforms without these facilities fail
+closed for content inspection; filename-only operation remains available.
+The size and page limits do not bound decompressed memory or parser runtime.
+Only the first three pages are considered, so later course references are missed.
+A course mention is evidence for a proposal, not proof of document ownership.
+Directory scanning, interactive classification, duplicate/version management,
+movement, and undo remain deferred.
+
+### Reproducible synthetic verification
+
+From the repository root, this subshell uses only temporary configuration and a
+synthetic PDF. It leaves its temporary directory available for inspection.
+
+```bash
+(
+  scratch=$(mktemp -d)
+  export COURSE_ORGANIZER_CONFIG="$scratch/config.json"
+  uv run course-organizer init --quarter fall2026 --destination "$scratch/Academic"
+  uv run course-organizer course add COGS109
+  uv run python - "$scratch/lec22.pdf" <<'PYTHON'
+import sys
+from pathlib import Path
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+writer = PdfWriter()
+page = writer.add_blank_page(width=612, height=792)
+font = DictionaryObject({
+    NameObject('/Type'): NameObject('/Font'),
+    NameObject('/Subtype'): NameObject('/Type1'),
+    NameObject('/BaseFont'): NameObject('/Helvetica'),
+})
+page[NameObject('/Resources')] = DictionaryObject({
+    NameObject('/Font'): DictionaryObject({NameObject('/F1'): writer._add_object(font)})
+})
+stream = DecodedStreamObject()
+stream.set_data(b'BT /F1 12 Tf 50 700 Td (COGS 109) Tj ET')
+page[NameObject('/Contents')] = writer._add_object(stream)
+writer.write(Path(sys.argv[1]))
+PYTHON
+  uv run course-organizer classify "$scratch/lec22.pdf"
+  uv run course-organizer classify "$scratch/lec22.pdf" --inspect-content
+  uv run course-organizer preview "$scratch/lec22.pdf" --inspect-content
+  test ! -e "$scratch/Academic"
+)
+```
+
+The first classification has an unresolved course. Inspection shows course
+`COGS109`, material type `Lecture slides`, number `22`, and source `PDF content`.
+Preview proposes `fall2026/COGS109/Lectures/Lecture22/slides.pdf` without creating it.
+For installation directly from GitHub, use
+`uv tool install git+https://github.com/<owner>/course-organizer.git` with the
+repository's actual owner; pypdf is a declared runtime dependency in the package.

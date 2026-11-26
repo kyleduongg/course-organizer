@@ -158,13 +158,27 @@ def classify(filename: str | Path, courses: Iterable[str]) -> ClassificationResu
         else None
     )
     course = next(iter(detected)) if len(detected) == 1 else None
-    reasons: list[str] = []
+    reasons = classification_reasons(course, kind, number, extension)
     if len(detected) > 1:
-        reasons.append(
+        reasons[0] = (
             "Ambiguous registered courses: " + ", ".join(sorted(detected)) + "."
         )
-    elif course is None:
-        reasons.append("No registered course found.")
+    return ClassificationResult(
+        original,
+        course,
+        kind,
+        number,
+        extension,
+        not reasons,
+        " ".join(reasons) or None,
+    )
+
+
+def classification_reasons(
+    course: str | None, kind: MaterialType, number: int | None, extension: str
+) -> list[str]:
+    """Shared completeness requirements for filename and file-aware results."""
+    reasons = [] if course else ["No registered course found."]
     if kind is MaterialType.UNKNOWN:
         reasons.append("No reliable material category found.")
     numbered = {
@@ -182,12 +196,4 @@ def classify(filename: str | Path, courses: Iterable[str]) -> ClassificationResu
         reasons.append("File extension is missing.")
     elif extension not in ACADEMIC_EXTENSIONS:
         reasons.append(f"Unsupported academic file extension: {extension}.")
-    return ClassificationResult(
-        original,
-        course,
-        kind,
-        number,
-        extension,
-        not reasons,
-        " ".join(reasons) or None,
-    )
+    return reasons
