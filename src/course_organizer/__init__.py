@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from course-organizer!")
+"""Tools for organizing academic course materials."""

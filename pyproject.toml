@@ -1,7 +1,7 @@
 [project]
 name = "course-organizer"
 version = "0.1.0"
-description = "Add your description here"
+description = "A command-line tool for organizing academic files by quarter, course, and material type."
 readme = "README.md"
 authors = [
     { name = "kyle", email = "kylekduong7@gmail.com" }
@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-course-organizer = "course_organizer:main"
+course-organizer = "course_organizer.cli:app"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
