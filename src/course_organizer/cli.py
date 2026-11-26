@@ -1,10 +1,22 @@
 """Command-line interface for course-organizer."""
 
 from importlib.metadata import version
+from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.table import Table
+
+from course_organizer.config import (
+    Config,
+    ConfigError,
+    config_path,
+    load_config,
+    normalize_course,
+    save_config,
+    validate_quarter,
+)
 
 app = typer.Typer(
     help="Organize academic files by quarter, course, and material type.",
@@ -32,5 +44,118 @@ def main(
         ),
     ] = False,
 ) -> None:
-    """Display help until file organization commands are available."""
-    typer.echo(ctx.get_help())
+    """Display help when no subcommand is invoked."""
+    if ctx.invoked_subcommand is None:
+        typer.echo(ctx.get_help())
+
+
+course_app = typer.Typer(help="Manage courses.", no_args_is_help=True)
+quarter_app = typer.Typer(help="Manage quarters.", no_args_is_help=True)
+config_app = typer.Typer(help="Inspect configuration.", no_args_is_help=True)
+app.add_typer(course_app, name="course")
+app.add_typer(quarter_app, name="quarter")
+app.add_typer(config_app, name="config")
+
+
+def require_config() -> Config:
+    try:
+        return load_config()
+    except ConfigError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+def persist(config: Config) -> None:
+    try:
+        save_config(config)
+    except ConfigError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+def quarter_argument(value: str) -> str:
+    try:
+        return validate_quarter(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def course_argument(value: str) -> str:
+    try:
+        return normalize_course(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command()
+def init(
+    quarter: Annotated[str, typer.Option("--quarter", callback=quarter_argument)],
+    destination: Annotated[Path, typer.Option("--destination")],
+) -> None:
+    """Save academic settings without moving files."""
+    config = Config(quarter, destination)
+    if config_path().exists():
+        typer.confirm(
+            "Configuration exists. Replace it and reset registered courses?", abort=True
+        )
+    persist(config)
+    typer.echo("Configuration saved.")
+
+
+@course_app.command("add")
+def course_add(code: Annotated[str, typer.Argument(callback=course_argument)]) -> None:
+    """Register a course."""
+    config = require_config()
+    if code in config.courses:
+        typer.echo(f"{code} is already registered.")
+        return
+    config.courses.append(code)
+    persist(config)
+    typer.echo(f"Added {code}.")
+
+
+@course_app.command("list")
+def course_list() -> None:
+    """List registered courses."""
+    config = require_config()
+    typer.echo(
+        "\n".join(config.courses) if config.courses else "No courses registered."
+    )
+
+
+@course_app.command("remove")
+def course_remove(
+    code: Annotated[str, typer.Argument(callback=course_argument)],
+) -> None:
+    """Remove a registered course."""
+    config = require_config()
+    if code not in config.courses:
+        typer.echo(f"{code} is not registered.")
+        return
+    config.courses.remove(code)
+    persist(config)
+    typer.echo(f"Removed {code}.")
+
+
+@quarter_app.command("set")
+def quarter_set(
+    quarter: Annotated[str, typer.Argument(callback=quarter_argument)],
+) -> None:
+    """Change the quarter while preserving other settings."""
+    config = require_config()
+    config.quarter = quarter
+    persist(config)
+    typer.echo(f"Active quarter set to {quarter}.")
+
+
+@config_app.command("show")
+def config_show() -> None:
+    """Display saved academic settings."""
+    config = require_config()
+    table = Table(title="Course Organizer Configuration")
+    table.add_column("Setting")
+    table.add_column("Value", overflow="fold")
+    table.add_row("Quarter", config.quarter)
+    table.add_row("Destination", str(config.destination))
+    table.add_row("Courses", ", ".join(config.courses) or "No courses registered")
+    Console().print(table)
