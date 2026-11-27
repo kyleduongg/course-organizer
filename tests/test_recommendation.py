@@ -16,7 +16,11 @@ from course_organizer.classifier import MaterialType as Kind
 from course_organizer.cli import app
 from course_organizer.config import Config, save_config
 from course_organizer.content import MAX_DOCUMENT_BYTES, ExtractionStatus
-from course_organizer.profiles import MAX_COURSES_PER_BUILD, ProfileLimitation
+from course_organizer.profiles import (
+    MAX_COURSES_PER_BUILD,
+    ProfileLimitation,
+    build_course_profiles,
+)
 from course_organizer.recommendation import (
     CourseEvidenceSource,
     RecommendationEngine,
@@ -629,3 +633,171 @@ def test_recommendations_do_not_log_coursework(
     assert result.status is Status.COMPLETE
     assert secret not in caplog.text
     assert secret not in repr(result)
+
+
+@pytest.mark.parametrize("suffix", ["-1", " - Part 2", "Part2", " (3)", "-v2"])
+def test_lecture_suffix_retains_filename_number(tmp_path, config, suffix):
+    source = make_pdf(tmp_path / f"{MODEL}-Lecture7{suffix}.pdf", ["Predictive models"])
+    result = recommend_file(source, config)
+    assert result.status is Status.COMPLETE
+    assert result.recommended_material_number == 7
+
+
+@pytest.mark.parametrize(
+    ("heading", "kind", "number"),
+    [
+        ("Lecture 03 | Part 1", Kind.LECTURE, 3),
+        ("Lecture 06 - Part II", Kind.LECTURE, 6),
+        ("Lecture No. 05", Kind.LECTURE, 5),
+        ("Lecture\n03\nPart 1", Kind.LECTURE, 3),
+        ("Homework 04: Model Fitting", Kind.HOMEWORK, 4),
+        ("Midterm Exam 02", Kind.EXAM, 2),
+    ],
+)
+def test_generic_pdf_academic_title_page(tmp_path, config, heading, kind, number):
+    source = make_pdf(
+        tmp_path / "packet.pdf",
+        [
+            f"NEXA 281: Data Analysis\nAvery Smith\nExample University\nFall 2096\n{heading}\nModel Fitting"
+        ],
+    )
+    result = recommend_file(source, config)
+    assert result.status is Status.COMPLETE
+    assert result.recommended_course == MODEL
+    assert result.recommended_material_type is kind
+    assert result.recommended_material_number == number
+
+
+def test_generic_lecture_later_introductory_page(tmp_path, config):
+    source = make_pdf(
+        tmp_path / "packet.pdf",
+        [
+            f"{MODEL}: Data Analysis",
+            "Avery Smith",
+            "Example University",
+            "Lecture 08 | Part 1",
+        ]
+        + ["Predictive models"] * 24,
+    )
+    result = recommend_file(source, config)
+    assert result.status is Status.COMPLETE
+    assert result.recommended_material_number == 8
+
+
+def test_large_generic_lecture_pdf(tmp_path, config):
+    source = make_pdf(
+        tmp_path / "packet.pdf",
+        [f"{MODEL}: Data Analysis\nLecture 3"],
+        attachment_size=29 * 1024 * 1024,
+    )
+    assert source.stat().st_size > 29 * 1024 * 1024
+    result = recommend_file(source, config)
+    assert result.status is Status.COMPLETE
+    assert result.recommended_material_number == 3
+    assert result.candidate_content_identity is not None
+
+    target = config.destination / config.quarter / MODEL / "Textbooks" / "packet.pdf"
+    target.parent.mkdir(parents=True)
+    source.rename(target)
+    profile = build_course_profiles(config)[0]
+    assert profile.coverage.input_bytes_budgeted == target.stat().st_size
+    assert profile.samples[0].content_identity == result.candidate_content_identity
+
+
+def test_generic_book_publication_and_front_matter(tmp_path, config):
+    pages = (
+        [
+            f"{MODEL}\nField Methods\nAn Introduction to Practical Measurement\nAvery Smith",
+            "Northfield University Press\nSecond Edition\nCopyright 2091",
+            "ISBN 978 1 234 56789 7\nAll rights reserved",
+            "Preface\nThis work introduces practical techniques.",
+            "Contents\n1 Measurement\n2 Calibration",
+        ]
+        + ["Measurement and calibration"] * 30
+        + ["Bibliography", "Index"]
+    )
+    source = make_pdf(
+        tmp_path / "packet.pdf", pages, metadata={"/Author": "Avery Smith"}
+    )
+    result = recommend_file(source, config)
+    assert result.status is Status.COMPLETE
+    assert result.recommended_material_type is Kind.TEXTBOOK
+
+
+def test_legacy_only_number_is_preserved_but_can_conflict(tmp_path, config):
+    source = write(tmp_path / f"{MODEL} practice e2.txt", "No academic heading")
+    assert recommend_file(source, config).recommended_material_number == 2
+    source.write_text("Practice Exam 3", encoding="utf-8")
+    result = recommend_file(source, config)
+    assert result.status is Status.CONFLICTING_EVIDENCE
+    assert result.recommended_material_number is None
+    assert result.conflicts[0].values == (2, 3)
+
+
+def test_introductory_numbered_headings_of_different_types_conflict(tmp_path, config):
+    source = make_pdf(
+        tmp_path / "packet.pdf",
+        [f"{MODEL}: Data Analysis\nLecture 3", "Homework 4: Model Fitting"],
+    )
+    result = recommend_file(source, config)
+    assert result.status is Status.CONFLICTING_EVIDENCE
+    assert result.proposed_relative_destination is None
+    assert result.unresolved_fields == (Field.MATERIAL_TYPE,)
+    assert {str(value) for value in result.conflicts[0].values} == {
+        Kind.LECTURE.value,
+        Kind.HOMEWORK.value,
+    }
+
+
+def test_suffixed_lecture_conflicts_with_explicit_other_number(tmp_path, config):
+    source = make_pdf(tmp_path / f"{MODEL}-Lecture7-1.pdf", ["Lecture 8 | Part 1"])
+    result = recommend_file(source, config)
+    assert result.status is Status.CONFLICTING_EVIDENCE
+    assert result.recommended_material_number is None
+    assert result.conflicts[0].values == (7, 8)
+
+
+def test_book_like_title_and_single_chapter_are_insufficient(tmp_path, config):
+    source = make_pdf(
+        tmp_path / "packet.pdf",
+        [
+            f"{MODEL}\nMethods in Data Analysis\nAn Introduction to Practical Measurement",
+            "Chapter 2 Further Reading",
+        ],
+        metadata={"/Author": "Avery Smith", "/Title": "Fields: Practical Measurement"},
+    )
+    result = recommend_file(source, config)
+    assert result.recommended_material_type is None
+    assert result.status is Status.PARTIAL
+
+
+def test_legacy_only_numbered_type_conflicts_with_document_title(tmp_path, config):
+    source = write(tmp_path / f"{MODEL} practice e2.txt", "Homework 3")
+    result = recommend_file(source, config)
+    assert result.status is Status.CONFLICTING_EVIDENCE
+    assert result.recommended_material_type is None
+    assert result.recommended_material_number is None
+    assert result.conflicts[0].field is Field.MATERIAL_TYPE
+
+
+def test_incidental_opening_sentence_is_not_an_authoritative_heading(tmp_path, config):
+    source = make_pdf(
+        tmp_path / "packet.pdf",
+        [f"{MODEL}: Course schedule\nHomework 3 was optional last year."],
+    )
+    result = recommend_file(source, config)
+    assert result.status is Status.PARTIAL
+    assert result.recommended_material_type is None
+
+
+@pytest.mark.parametrize("fragment", ["4.2", "4 and 2", "4 - 2", "4-2-26"])
+def test_ambiguous_filename_digits_do_not_restore_legacy_number(
+    tmp_path, config, fragment
+):
+    source = make_pdf(
+        tmp_path / f"{MODEL} Lecture {fragment}.pdf", ["Predictive models"]
+    )
+    result = recommend_file(source, config)
+    assert result.original_classification.material_number == 4
+    assert result.status is Status.PARTIAL
+    assert result.recommended_material_number is None

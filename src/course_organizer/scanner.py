@@ -80,6 +80,7 @@ class ScanEntry:
     destination_occupied: bool = False
     version_decision: VersionDecision | None = None
     approved_content_digest: str | None = None
+    provisional_destination: Path | None = None
 
 
 @dataclass(frozen=True)

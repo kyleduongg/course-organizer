@@ -575,3 +575,45 @@ def test_candidate_replaced_since_scan_does_not_enter_analysis(
     assert result.exit_code == 0, result.output
     assert "candidate changed" in result.output
     assert "Ready: 0" in result.output
+
+
+def test_smart_preview_destination_column_labels_unapproved_path(inbox, config):
+    save_config(config)
+    write(inbox / f"{MODEL} homework 3.txt", "Homework 3")
+    result = run("scan", inbox, "--smart")
+    assert result.exit_code == 0, result.output
+    # The summary and the main preview each display the proposal.
+    assert result.output.count("Homework03/homework.txt") >= 2
+    assert "Ready: 0" in result.output
+
+
+def test_smart_pdf_limit_skips_before_analysis(inbox, config, monkeypatch):
+    save_config(config)
+    path = inbox / f"{MODEL} lecture 3.pdf"
+    with path.open("wb") as stream:
+        stream.truncate(50 * 1024 * 1024 + 1)
+    inspect = Mock(side_effect=AssertionError("Oversize PDF should be skipped"))
+    monkeypatch.setattr(recommendation, "_inspect_candidate", inspect)
+    result = run("scan", inbox, "--smart")
+    assert result.exit_code == 0, result.output
+    assert "per-file byte limit" in result.output
+    assert "Ready: 0" in result.output
+    inspect.assert_not_called()
+
+
+def test_smart_scan_recommends_large_pdf_without_movement(inbox, config):
+    save_config(config)
+    source = make_pdf(
+        inbox / "packet.pdf",
+        [
+            f"{MODEL}: Data Analysis\nAvery Smith\nExample University\nFall 2096\nLecture 03 | Part 1"
+        ],
+        attachment_size=29 * 1024 * 1024,
+    )
+    result = run("scan", inbox, "--smart")
+    assert result.exit_code == 0, result.output
+    assert "Lecture slides #3" in result.output
+    assert "Lecture03/slides.pdf" in result.output
+    assert "Ready: 0" in result.output
+    assert source.is_file()
+    assert not config.destination.exists()

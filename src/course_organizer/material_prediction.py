@@ -8,6 +8,7 @@ penalty, including when extraction only covers a sample of the document.
 
 import itertools
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import StrEnum
@@ -30,7 +31,8 @@ MIN_SCORE = 7
 MIN_MARGIN = 3
 MAX_FILENAME_CHARACTERS = 512
 MAX_LINE_CHARACTERS = 512
-MAX_TITLE_LINES = 4
+MAX_TITLE_LINES = 16
+MAX_INTRODUCTORY_PAGES = 5
 
 
 class MaterialPredictionStatus(StrEnum):
@@ -94,6 +96,7 @@ class MaterialPrediction:
     conflicts: tuple[MaterialConflict, ...]
     extraction: ExtractionCoverage
     explanation: str
+    filename_number_ambiguous: bool = False
 
 
 # Longest compounds are consumed first. Compact names must be fully tokenizable
@@ -156,7 +159,14 @@ def _compact_tokens(value: str) -> list[str]:
 
 
 def _filename_tokens(stem: str) -> tuple[str, ...]:
-    stem = _DATE.sub(" ", stem.lower())
+    stem = _DATE.sub(" maskeddate ", stem.lower())
+    stem = re.sub(
+        r"(?:\s*\([0-9]{1,3}\)|"
+        r"(?:[-_ ]+|(?<=[0-9]))(?:v(?:er(?:sion)?)?|rev(?:ision)?|part|pt)[ ._-]*[0-9]{1,3}|"
+        r"(?<=[0-9])-[0-9]{1,2})+$",
+        "",
+        stem,
+    )
     stem = _NUMBER_JOINER.sub(" ", stem)
     stem = _COMPOUNDS.sub(lambda match: re.sub(r"[ _-]", "", match[0]), stem)
     tokens: list[str] = []
@@ -180,6 +190,20 @@ def _filename_tokens(stem: str) -> tuple[str, ...]:
 def _heading_tokens(value: str, *, exact: bool = False) -> tuple[str, ...]:
     value = _DATE.sub(" ", value.lower()).strip().lstrip("#* ").rstrip("* ")
     value = _NUMBER_JOINER.sub(" ", value)
+    course_prefix = re.match(
+        r"^([a-z]{2,8})[ \t_-]*[0-9]{2,4}[a-z]?(?:[ \t]*:[ \t]*|[ \t]+)",
+        value,
+    )
+    if course_prefix and course_prefix[1] not in _ALIASES:
+        value = value[course_prefix.end() :]
+    value = re.sub(r"(?<=\d)\s*\|\s*", ": ", value)
+    value = re.sub(
+        r"(?<=\d)(?:\s+|\s*[(/,–—-]\s*)(?:part|pt)\.?\s*(?:\d+|[ivxlcdm]+)\b.*$",
+        "",
+        value,
+    )
+    value = re.sub(r"\b(?:midterm|final)\s+exam\b", "exam", value)
+    value = re.sub(r"\bno\.?\s+(?=#?\d)", "", value)
     value = _TITLE_PREFIX.sub(r"\1", value)
     value = _COMPOUNDS.sub(lambda match: re.sub(r"[ _-]", "", match[0]), value)
     # A title may have a delimited subtitle. Preserve an explicit number
@@ -297,7 +321,14 @@ def _add_labels(
         strong = any(
             label.material_type is kind and label.strong_filename for label in labels
         )
-        weight = MIN_SCORE if source is EvidenceSource.FILENAME and strong else 4
+        authoritative = source is EvidenceSource.HEADING and any(
+            label.material_type is kind and label.number is not None for label in labels
+        )
+        weight = (
+            MIN_SCORE
+            if authoritative or (source is EvidenceSource.FILENAME and strong)
+            else 4
+        )
         if source is EvidenceSource.METADATA and evidence[kind]:
             weight = 2  # PDF titles often duplicate the heading.
         evidence[kind].append(
@@ -330,7 +361,6 @@ _SPEAKER = re.compile(
 
 def _structure(
     lines: list[str],
-    metadata_author: bool,
     extraction: ExtractionResult,
     evidence: dict[MaterialType, list[MaterialEvidence]],
 ) -> None:
@@ -352,28 +382,58 @@ def _structure(
         )
 
     chapters = {match[1].lower() for line in lines if (match := _CHAPTER.match(line))}
-    contents = groups(r"^(?:table of )?contents\s*[:.]?$") > 0
-    publication = groups(
-        r"\bisbn(?:-1[03])?\s*[: ]\s*[\d-]{10,}", r"\ball rights reserved\b"
+    contents = groups(r"^(?:table of )?contents\s*[:.]?$") > 0 or any(
+        front.casefold() == "table of" and back.casefold() == "contents"
+        for front, back in itertools.pairwise(lines)
     )
+    isbn = groups(
+        r"\bisbn(?:[- ]1[03])?\s*[: ]\s*"
+        r"(?:(?:[0-9][ -]*){12}[0-9]|(?:[0-9][ -]*){9}[0-9x])\b(?![ -]*\d)"
+    )
+    imprint = groups(
+        r"\ball rights reserved\b|\bcopyright\s*(?:©\s*)?(?:19|20)\d{2}\b",
+        r"\b(?:published by|university press)\b",
+        r"\b(?:\w+|\d+)\s+edition\b",
+    )
+    sections = {
+        match[1]
+        for line in lines
+        if (match := re.match(r"^(\d{1,2})\.\d{1,2}\s+[A-Z]", line))
+    }
+    preface = groups(r"^(?:preface|foreword)\b")
+    back_matter = groups(r"^(?:bibliography|references|index)\s*[:.]?$")
     credited = groups(r"^(?:authors?\s*:|by\s+[A-Z])\s*\S") > 0
-    if len(chapters) >= 2:
-        add(MaterialType.TEXTBOOK, 4, "Multiple distinct chapter headings or entries")
-    if contents:
-        add(MaterialType.TEXTBOOK, 3, "Table of contents heading")
-    if publication:
-        add(MaterialType.TEXTBOOK, 3, "Book publication information")
-    if (metadata_author or credited) and (
-        len(chapters) >= 2 or contents or publication
+    book_features = (
+        (len(chapters) >= 2, 4, "Multiple distinct chapter headings or entries"),
+        (contents, 3, "Table of contents heading"),
+        (len(sections) >= 2, 2, "Numbered sections from multiple chapters"),
+        (isbn or imprint >= 2, 4, "ISBN or multiple publishing details"),
+        (preface, 2, "Preface or foreword heading"),
+        (back_matter, min(back_matter, 2), "Bibliography or index heading"),
+    )
+    # Require complementary structure. Length and title/author metadata can
+    # corroborate a book, but also commonly occur in reports and course packs.
+    if sum(bool(found) for found, _, _ in book_features) >= 2 and (
+        len(chapters) >= 2 or contents or isbn or imprint >= 2
     ):
-        add(MaterialType.TEXTBOOK, 1, "Authorship credit alongside book structure")
-    if (
-        len(chapters) >= 2
-        and extraction.file_format is DocumentFormat.PDF
-        and (extraction.page_count or 0) >= 80
-        and extraction.pages_inspected >= 2
-    ):
-        add(MaterialType.TEXTBOOK, 1, "Long PDF with structure visible in the sample")
+        for found, weight, description in book_features:
+            if found:
+                add(MaterialType.TEXTBOOK, weight, description)
+        if extraction.metadata.author or credited:
+            add(MaterialType.TEXTBOOK, 1, "Authorship credit alongside book structure")
+        title = extraction.metadata.title or ""
+        if len(lines) >= 2 and (
+            ":" in title
+            or any(
+                re.match(
+                    r"^(?:an? introduction|a guide|principles)\b", line, re.IGNORECASE
+                )
+                for line in lines[1:5]
+            )
+        ):
+            add(MaterialType.TEXTBOOK, 1, "Title and subtitle alongside book structure")
+        if (extraction.page_count or 0) >= 80 and extraction.pages_inspected >= 2:
+            add(MaterialType.TEXTBOOK, 1, "Long document with book structure")
 
     timestamps = sum(bool(_TIMESTAMP.match(line)) for line in lines)
     speakers = sum(
@@ -552,6 +612,16 @@ def predict_material(
     stem = Path(str(filename).replace("\\", "/")).stem
     tokens = _filename_tokens(stem) if len(stem) <= MAX_FILENAME_CHARACTERS else ()
     filename_labels = _labels(tokens)
+    filename_number_ambiguous = any(
+        _ALIASES.get(marker) in {"lecture", "homework", "exam", "transcript"}
+        and (
+            following == "maskeddate"
+            or following.isdecimal()
+            and index + 2 < len(tokens)
+            and tokens[index + 2].isdecimal()
+        )
+        for index, (marker, following) in enumerate(itertools.pairwise(tokens))
+    )
     evidence: dict[MaterialType, list[MaterialEvidence]] = defaultdict(list)
     numbers: set[MaterialNumberEvidence] = set()
     conflicts: list[MaterialConflict] = []
@@ -565,43 +635,77 @@ def predict_material(
         )
 
     heading_types: set[MaterialType] = set()
+    numbered_document_types: set[MaterialType] = set()
     if extraction and extraction.status in {
         ExtractionStatus.SUCCESS,
         ExtractionStatus.NO_TEXT,
     }:
-        lines = [
-            line.strip().lstrip("# ").strip()
-            for line in extraction.text[:MAX_EXTRACTED_CHARACTERS].splitlines()
-            if 0 < len(line.strip()) <= MAX_LINE_CHARACTERS
-        ]
-        heading_tokens = [
-            _heading_tokens(line)
-            for line in lines[:MAX_TITLE_LINES]
-            if not _SLIDE.match(line)
-        ]
-        primary = next((tokens for tokens in heading_tokens if tokens), ())
-        if primary:
-            next_heading = heading_tokens[heading_tokens.index(primary) + 1 :][:1]
-            if (
-                next_heading
-                and len(next_heading[0]) == 1
-                and _ALIASES.get(next_heading[0][0])
-                in {
-                    "solutions",
-                    "practice",
-                    "prep",
-                    "flashcards",
-                    "guide",
-                    "transcript",
-                }
+        text = extraction.text[:MAX_EXTRACTED_CHARACTERS]
+
+        def clean_lines(section: str, *, headings: bool = False) -> list[str]:
+            return [
+                unicodedata.normalize("NFKC", line[:MAX_LINE_CHARACTERS])
+                .lstrip("# ")
+                .strip()
+                for raw in section.splitlines()
+                if (line := raw.strip())
+                and (not headings or len(line) <= MAX_LINE_CHARACTERS)
+            ]
+
+        lines = clean_lines(text)
+        starts = extraction.page_starts or (0,)
+        ends = (*starts[1:], len(text))
+        heading_tokens: list[tuple[str, ...]] = []
+        title_lines = (
+            MAX_TITLE_LINES if extraction.file_format is DocumentFormat.PDF else 4
+        )
+        for start, end in itertools.islice(
+            zip(starts, ends, strict=True), MAX_INTRODUCTORY_PAGES
+        ):
+            page_lines = clean_lines(text[start:end], headings=True)[:title_lines]
+            for index, (line, following) in enumerate(
+                itertools.pairwise([*page_lines, ""])
             ):
-                primary += next_heading[0]
+                if _SLIDE.match(line):
+                    continue
+                tokens = _heading_tokens(line, exact=True)
+                if not tokens and not heading_tokens:
+                    descriptive = _heading_tokens(line)
+                    if not any(
+                        label.number is not None for label in _labels(descriptive)
+                    ) or re.search(r"(?<!\w)\d{1,3}\s+[A-Z][^.!?]*$", line):
+                        tokens = descriptive
+                if re.match(r"^#?\d{1,3}\b", following) and any(
+                    label.material_type in NUMBER_REQUIRED_TYPES
+                    and label.number is None
+                    for label in _labels(tokens)
+                ):
+                    tokens = (
+                        _heading_tokens(f"{line} {following}", exact=True) or tokens
+                    )
+                if tokens:
+                    heading_tokens.append(tokens)
+                    if start and index == 0:
+                        numbered_document_types.update(
+                            label.material_type
+                            for label in _labels(tokens)
+                            if label.number is not None
+                        )
+
+        primary = heading_tokens[0] if heading_tokens else ()
+        if (
+            len(heading_tokens) > 1
+            and len(heading_tokens[1]) == 1
+            and _ALIASES.get(heading_tokens[1][0])
+            in {"solutions", "practice", "prep", "flashcards", "guide", "transcript"}
+        ):
+            primary += heading_tokens[1]
         heading_labels = _labels(primary)
         heading_types = {label.material_type for label in heading_labels}
         if heading_types & (NUMBER_REQUIRED_TYPES | {MaterialType.FLASHCARDS}):
             heading_tokens.extend(
                 _heading_tokens(line, exact=True)
-                for line in lines[MAX_TITLE_LINES:]
+                for line in clean_lines(text, headings=True)
                 if any(character.isdecimal() for character in line)
                 and not _SLIDE.match(line)
             )
@@ -620,8 +724,13 @@ def predict_material(
                 (extraction.metadata.subject or "")[:MAX_METADATA_CHARACTERS]
             )
         )
+        numbered_document_types.update(
+            label.material_type
+            for label in (*heading_labels, *metadata_labels)
+            if label.number is not None
+        )
         _add_labels(metadata_labels, EvidenceSource.METADATA, evidence, numbers)
-        _structure(lines, bool(extraction.metadata.author), extraction, evidence)
+        _structure(lines, extraction, evidence)
 
     document = _rank(evidence)
     document_types = {
@@ -631,7 +740,14 @@ def predict_material(
     }
     _add_labels(filename_labels, EvidenceSource.FILENAME, evidence, numbers)
     filename_types = {label.material_type for label in filename_labels}
-    document_claims = document_types or heading_types
+    document_claims = (document_types or heading_types) | numbered_document_types
+    if len(numbered_document_types) > 1:
+        conflicts.append(
+            MaterialConflict(
+                "Explicit document titles identify different material types.",
+                tuple(sorted(numbered_document_types, key=lambda kind: kind.name)),
+            )
+        )
     if filename_types and document_claims - filename_types:
         conflicts.append(
             MaterialConflict(
@@ -679,6 +795,7 @@ def predict_material(
             tuple(conflicts),
             coverage,
             explanation,
+            filename_number_ambiguous,
         )
 
     if type_conflict:

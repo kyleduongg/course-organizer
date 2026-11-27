@@ -18,7 +18,11 @@ from course_organizer.classifier import (
     classification_reasons,
 )
 from course_organizer.config import Config
-from course_organizer.content import MAX_DOCUMENT_BYTES, ExtractionStatus
+from course_organizer.content import (
+    ExtractionStatus,
+    document_byte_limit,
+    document_format,
+)
 from course_organizer.filesystem import FileIdentity
 from course_organizer.hashing import hash_file
 from course_organizer.manual import (
@@ -291,13 +295,15 @@ def _record(
 ) -> ReviewDecision:
     path, snapshot = result.candidate_path, result.candidate_identity
     digest = result.candidate_content_identity
+    file_format = document_format(path) if path is not None else None
     try:
         if (
             path is None
             or snapshot is None
             or digest is None
             or snapshot.links != 1
-            or snapshot.size > MAX_DOCUMENT_BYTES
+            or file_format is None
+            or snapshot.size > document_byte_limit(file_format)
             or hash_file(path, snapshot) != digest
         ):
             raise OSError("Candidate identity could not be verified.")

@@ -5,8 +5,8 @@ and PDF metadata have equal precedence. A disagreement leaves the course open.
 Similarity runs only in the absence of explicit evidence and keeps its own gates.
 For material, the weighted predictor takes precedence over the original filename
 heuristics. The latter can supply a type on weak or absent evidence when all
-observed material labels agree with it. Numbers come only from evidence scoped
-to the selected material type.
+observed material labels agree with it. The original number contributes only
+when its type agrees with the selected type, and disagreements remain open.
 
 The candidate byte limit applies before hashing or parsing. Each supported PDF
 can be parsed twice (bounded extraction and legacy three-page inspection).
@@ -33,12 +33,12 @@ from course_organizer.classifier import (
 )
 from course_organizer.config import Config
 from course_organizer.content import (
-    MAX_DOCUMENT_BYTES,
     ContentResult,
     DocumentFormat,
     ExtractionResult,
     ExtractionStatus,
     detect_pdf_course,
+    document_byte_limit,
     document_format,
     extract_document,
 )
@@ -50,6 +50,7 @@ from course_organizer.filesystem import (
 )
 from course_organizer.hashing import hash_descriptor, regular_identity
 from course_organizer.material_prediction import (
+    EvidenceSource,
     MaterialPrediction,
     MaterialPredictionStatus,
     predict_material,
@@ -214,11 +215,11 @@ def _inspect_candidate(
                     "Document extension is unsupported for extraction.",
                 )
                 return replace(candidate, identity=before)
-            if before.size > MAX_DOCUMENT_BYTES:
+            if before.size > document_byte_limit(file_format):
                 candidate = _failure(
                     path,
                     ExtractionStatus.TOO_LARGE,
-                    "Candidate exceeds the analysis byte limit.",
+                    "Analysis skipped: candidate exceeds the per-file byte limit.",
                 )
                 return replace(candidate, identity=before)
             with os.fdopen(open_regular_candidate(parent, path.name), "rb") as stream:
@@ -322,7 +323,7 @@ def _filename_courses(
 
 def _select_material(
     original: ClassificationResult, prediction: MaterialPrediction
-) -> tuple[MaterialType | None, int | None, str]:
+) -> tuple[MaterialType | None, tuple[int, ...], str]:
     kind = prediction.material_type
     explanation = prediction.explanation
     if (
@@ -348,7 +349,17 @@ def _select_material(
     numbers = {
         item.number for item in prediction.number_evidence if item.material_type is kind
     }
-    return kind, next(iter(numbers)) if len(numbers) == 1 else None, explanation
+    if (
+        kind is original.material_type
+        and original.material_number is not None
+        and not prediction.filename_number_ambiguous
+    ):
+        if not numbers:
+            explanation += " Retained the original filename material number."
+        numbers.add(original.material_number)
+    elif prediction.filename_number_ambiguous and not numbers:
+        explanation += " The filename number is ambiguous."
+    return kind, tuple(sorted(numbers)), explanation
 
 
 class RecommendationEngine:
@@ -481,14 +492,40 @@ class RecommendationEngine:
             )
 
         material = predict_material(path, extraction)
-        kind, number, material_explanation = _select_material(original, material)
+        kind, numbers, material_explanation = _select_material(original, material)
+        if (
+            kind is not None
+            and kind is not original.material_type
+            and original.material_type in NUMBER_REQUIRED_TYPES
+            and original.material_number is not None
+            and not any(
+                evidence.source is EvidenceSource.FILENAME
+                for item in material.candidates
+                if item.material_type is kind
+                for evidence in item.evidence
+            )
+        ):
+            material_explanation = (
+                "The original filename and document identify different material types."
+            )
+            conflicts.append(
+                RecommendationConflict(
+                    RecommendationField.MATERIAL_TYPE,
+                    (original.material_type.value, kind.value),
+                    material_explanation,
+                )
+            )
+            kind, numbers = None, ()
+        number = numbers[0] if len(numbers) == 1 else None
         explanations.append(material_explanation)
         for conflict in material.conflicts:
             if conflict.numbers:
                 conflicts.append(
                     RecommendationConflict(
                         RecommendationField.MATERIAL_NUMBER,
-                        conflict.numbers,
+                        numbers
+                        if kind in conflict.material_types
+                        else conflict.numbers,
                         conflict.description,
                     )
                 )
@@ -500,6 +537,19 @@ class RecommendationEngine:
                         conflict.description,
                     )
                 )
+
+        if len(numbers) > 1 and not any(
+            conflict.field is RecommendationField.MATERIAL_NUMBER
+            and conflict.values == numbers
+            for conflict in conflicts
+        ):
+            conflicts.append(
+                RecommendationConflict(
+                    RecommendationField.MATERIAL_NUMBER,
+                    numbers,
+                    "The original filename and deeper analysis identify different material numbers.",
+                )
+            )
 
         unresolved = []
         if course is None:
@@ -521,6 +571,7 @@ class RecommendationEngine:
             ExtractionStatus.CHANGED: RecommendationStatus.CANDIDATE_CHANGED,
             ExtractionStatus.UNSAFE_PATH: RecommendationStatus.UNSAFE_PATH,
             ExtractionStatus.UNAVAILABLE: RecommendationStatus.EXTRACTION_FAILED,
+            ExtractionStatus.TOO_LARGE: RecommendationStatus.EXTRACTION_FAILED,
         }
         if extraction.status in fatal:
             status = fatal[extraction.status]

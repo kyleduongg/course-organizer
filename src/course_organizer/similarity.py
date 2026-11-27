@@ -48,6 +48,8 @@ MIN_SIMILARITY = 0.25
 MIN_MARGIN = 0.08
 MAX_VOCABULARY = 16_000
 MAX_SHARED_TERMS = 8
+MAX_SECTIONS = 16
+SECTION_WORDS = 240
 
 _TOKEN = re.compile(r"[^\W_]+|[^\s]")
 _CODE = re.compile(r"([A-Z]+)([0-9]+)([A-Z]?)")
@@ -186,6 +188,79 @@ def _fit_reference(
     return vectorizer, matrix, {document: index for index, document in enumerate(rows)}
 
 
+def _section_agreement(
+    text: str,
+    page_starts: tuple[int, ...],
+    codes: re.Pattern[str],
+    vectorizer: TfidfVectorizer,
+    course_vectors: dict[str, tuple[csr_matrix, csr_matrix]],
+    course_words: dict[str, set[str]],
+    vocabulary: set[str],
+) -> list[str]:
+    """Collect decisive local matches from distinct passages in sampled text."""
+    starts = page_starts or (0,)
+    sections: list[str] = []
+    for start, end in zip(starts, (*starts[1:], len(text)), strict=True):
+        for paragraph in re.split(r"\n[ \t]*\n", text[start:end]):
+            tokens = list(re.finditer(r"\S+", paragraph))
+            boundaries = [0]
+            boundaries.extend(
+                match.start() for match in tokens[SECTION_WORDS::SECTION_WORDS]
+            )
+            sections.extend(
+                paragraph[left:right]
+                for left, right in zip(
+                    boundaries, (*boundaries[1:], len(paragraph)), strict=True
+                )
+                if right > left
+            )
+
+    # Spread the comparison slots over the document, including the last section.
+    if len(sections) > MAX_SECTIONS:
+        sections = [
+            sections[index * (len(sections) - 1) // (MAX_SECTIONS - 1)]
+            for index in range(MAX_SECTIONS)
+        ]
+    votes = []
+    seen: list[set[str]] = []
+    for section in sections:
+        features = _features(section, codes)
+        words = _words(features)
+        known = words & vocabulary
+        if (
+            len(known) < MIN_KNOWN_WORDS
+            or len(known) / len(words) < MIN_VOCABULARY_COVERAGE
+            or any(
+                len(known & other) >= 0.65 * min(len(known), len(other))
+                for other in seen
+            )
+        ):
+            continue
+        vector = vectorizer.transform([features])
+        scores = sorted(
+            (
+                (
+                    0.25 * float(vector.multiply(centroid).sum())
+                    + 0.75 * float((vectors @ vector.T).max()),
+                    course,
+                )
+                for course, (vectors, centroid) in course_vectors.items()
+            ),
+            reverse=True,
+        )
+        score, winner = scores[0]
+        runner_score, runner = scores[1]
+        if (
+            score >= MIN_SIMILARITY
+            and score - runner_score >= MIN_MARGIN
+            and len((known & course_words[winner]) - course_words[runner])
+            >= MIN_KNOWN_WORDS
+        ):
+            seen.append(known)
+            votes.append(winner)
+    return votes
+
+
 def predict_course(
     candidate: ExtractionResult,
     profiles: Sequence[CourseProfile],
@@ -306,10 +381,14 @@ def predict_course(
     labels = vectorizer.get_feature_names_out()
     scores = []
     shared_word_counts = {}
+    course_vectors = {}
+    course_words = {}
     for course, group in retained.items():
         vectors = matrix[[rows[document] for document in group]]
         mean_weights = csr_matrix([[1.0 / len(group)] * len(group)])
         centroid = normalize(mean_weights @ vectors, norm="l2")
+        course_vectors[course] = (vectors, centroid)
+        course_words[course] = set().union(*(_words(document) for document in group))
         positive = candidate_vector.multiply(centroid).tocsr()
         score = round(min(1.0, max(0.0, float(positive.sum()))), 12)
         terms = [
@@ -347,7 +426,26 @@ def predict_course(
             PredictionStatus.SINGLE_USABLE_PROFILE,
             "Only one course has usable evidence, so there is no competing score.",
         )
+    votes = _section_agreement(
+        candidate.text[:MAX_EXTRACTED_CHARACTERS],
+        candidate.page_starts,
+        codes,
+        vectorizer,
+        course_vectors,
+        course_words,
+        vocabulary,
+    )
+    if len(set(votes)) > 1:
+        return result(
+            PredictionStatus.AMBIGUOUS,
+            "Different candidate sections support different courses.",
+        )
     if margin < MIN_MARGIN:
+        if votes.count(best.course_code) >= 2:
+            return result(
+                PredictionStatus.RECOMMENDED,
+                "Multiple distinct candidate sections support the leading course.",
+            )
         return result(
             PredictionStatus.AMBIGUOUS,
             "The leading courses are too close in cosine similarity.",

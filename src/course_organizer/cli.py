@@ -468,7 +468,7 @@ def scan(
             directory,
             config,
             recursive=recursive,
-            inspect_content=inspect_content or smart,
+            inspect_content=inspect_content,
             check_duplicates=check_duplicates and not (interactive or smart),
             version_homework=version_homework and not (interactive or smart),
         )
@@ -546,12 +546,17 @@ def scan(
                 detection += " · Corrected " + ", ".join(entry.manual_fields)
             elif entry.detection_source is not DetectionSource.MANUAL:
                 detection = f"{detection} + Manual" if detection else "Manual"
+        destination = (
+            entry.relative_destination.as_posix() if entry.relative_destination else ""
+        )
+        if smart and entry.provisional_destination is not None:
+            destination = f"Proposed (approval pending)\n{entry.provisional_destination.as_posix()}"
         values = (
             entry.source_path.relative_to(result.source_directory).as_posix(),
             (classification.course_code or "") if classification else "",
             material,
             detection,
-            entry.relative_destination.as_posix() if entry.relative_destination else "",
+            destination,
         )
         table.add_row(
             *(Text(safe_terminal_text(value) if smart else value) for value in values),
@@ -662,7 +667,7 @@ def organize(
             directory,
             config,
             recursive=recursive,
-            inspect_content=inspect_content or smart,
+            inspect_content=inspect_content,
             check_duplicates=check_duplicates and not (interactive or smart),
             version_homework=version_homework and not (interactive or smart),
         )

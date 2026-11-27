@@ -31,7 +31,8 @@ MAX_PDF_BYTES = (
 )  # Conservative input limit; not a decoded-memory limit.
 MAX_PAGES = 3
 
-MAX_DOCUMENT_BYTES = MAX_PDF_BYTES
+MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
+MAX_NON_PDF_BYTES = 20 * 1024 * 1024
 MAX_TEXT_READ_BYTES = 1024 * 1024
 MAX_SAMPLED_PAGES = 12
 MAX_EXTRACTED_CHARACTERS = 200_000
@@ -71,7 +72,8 @@ class ExtractionResult:
 
     Truncation indicates omitted input, pages, or output characters. Incomplete
     also covers failed extraction and parser warnings. NO_TEXT can be complete
-    when all available pages or bytes were inspected.
+    when all available pages or bytes were inspected. PDF page offsets index
+    the sampled pages in the combined text.
     """
 
     status: ExtractionStatus
@@ -83,6 +85,7 @@ class ExtractionResult:
     truncated: bool = False
     incomplete: bool = False
     explanation: str | None = None
+    page_starts: tuple[int, ...] = ()
 
     @property
     def pages_inspected(self) -> int:
@@ -120,6 +123,7 @@ def _with_text(
         result,
         status=ExtractionStatus.SUCCESS if has_text else ExtractionStatus.NO_TEXT,
         text=text if has_text else "",
+        page_starts=result.page_starts if has_text else (),
         truncated=truncated,
         incomplete=truncated or result.incomplete,
         explanation=result.explanation
@@ -130,11 +134,17 @@ def _with_text(
 def _sample_pdf_pages(count: int) -> tuple[int, ...]:
     if count <= MAX_SAMPLED_PAGES:
         return tuple(range(count))
-    # Keep the first two pages, then distribute the remaining slots through
-    # the end of the document using integer arithmetic.
-    return (0,) + tuple(
-        1 + slot * (count - 2) // (MAX_SAMPLED_PAGES - 2)
-        for slot in range(MAX_SAMPLED_PAGES - 1)
+    # Preserve front matter and back matter while sampling through the body.
+    front = 5
+    distributed = MAX_SAMPLED_PAGES - front - 2
+    return (
+        *range(front),
+        *(
+            front + slot * (count - front - 2) // distributed
+            for slot in range(distributed)
+        ),
+        count - 2,
+        count - 1,
     )
 
 
@@ -196,14 +206,19 @@ def _extract_pdf(
         budget = max_characters - len(separator) * max(0, len(indices) - 1)
         budget //= max(1, len(indices))
         pages: list[str] = []
+        page_starts = []
+        offset = 0
         for index in indices:
             text = normalize_document_text(reader.pages[index].extract_text() or "")
             inspected.append(index + 1)
             truncated |= len(text) > budget
+            page_starts.append(offset)
             pages.append(text[:budget].strip("\n"))
+            offset += len(pages[-1]) + len(separator)
         result = replace(
             result,
             inspected_pages=tuple(inspected),
+            page_starts=tuple(page_starts),
             incomplete=warned,
             explanation="PDF parser reported warnings." if warned else None,
         )
@@ -234,6 +249,12 @@ def document_format(path: Path) -> DocumentFormat | None:
     return _DOCUMENT_EXTENSIONS.get(path.suffix.lower())
 
 
+def document_byte_limit(file_format: DocumentFormat) -> int:
+    return (
+        MAX_DOCUMENT_BYTES if file_format is DocumentFormat.PDF else MAX_NON_PDF_BYTES
+    )
+
+
 def extract_document(
     path: str | Path,
     *,
@@ -243,8 +264,8 @@ def extract_document(
     """Extract PDF, UTF-8 TXT, or UTF-8 Markdown by case-insensitive extension.
 
     When supplied, require the file to match the caller's identity snapshot.
-    Reject files above 20 MiB. Read at most 1 MiB from text files and inspect
-    at most 12 PDF pages. The character cap may be lowered to 24 or more.
+    Reject PDFs above 50 MiB and other files above 20 MiB. Read at most 1 MiB
+    from text files and inspect at most 12 PDF pages. The character cap may be lowered to 24 or more.
     Return up to 200,000 text characters plus four PDF
     metadata fields of at most 1,024 characters each. PDF parsing runs in
     process: these limits do not bound pypdf's decoded memory, page tree
@@ -290,9 +311,11 @@ def extract_document(
             )
             if expected_identity is not None and before != expected_identity:
                 return changed
-            if before.size > MAX_DOCUMENT_BYTES:
+            byte_limit = document_byte_limit(file_format)
+            if before.size > byte_limit:
                 return failure(
-                    ExtractionStatus.TOO_LARGE, "Source exceeds the 20 MiB file limit."
+                    ExtractionStatus.TOO_LARGE,
+                    f"Source exceeds the {byte_limit // (1024 * 1024)} MiB file limit.",
                 )
             with os.fdopen(
                 open_regular_candidate(parent, path.name), "rb", buffering=0

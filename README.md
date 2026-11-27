@@ -1008,7 +1008,7 @@ including the configuration and journal, live under a new temporary directory.
 )
 ```
 
-## Smart classification (Phase 14.6.7)
+## Smart classification (Phase 14.6.8A)
 
 ```bash
 course-organizer recommend PATH
@@ -1024,14 +1024,17 @@ recommended fields, provisional standardized destination, available similarity
 rankings, and material evidence. It also reports open fields, conflicts, and
 extraction limitations. It performs no review or writes.
 
-`--smart` includes `--inspect-content`, `--check-duplicates`, and
-`--version-homework`. Passing any of those options explicitly is redundant.
-`--recursive` and `--show-pairs` remain independent. The individual options and
-legacy manual review keep their behavior when `--smart` is omitted.
+`--smart` includes bounded content analysis, duplicate checks, and homework
+versioning. `--inspect-content` explicitly requests the legacy PDF pre-pass,
+whose results smart analysis can reuse. `--recursive` and `--show-pairs` remain
+independent. The individual options and legacy manual review keep their
+behavior when `--smart` is omitted.
 
-- `scan --smart` displays proposals alongside the read-only scanner preview.
-  `scan --smart --interactive` adds in-memory recommendation review on a
-  terminal. The classifications apply only to that preview.
+- `scan --smart` displays original and recommended classifications, material
+  numbers, open fields, conflicts, and resource skips. The destination column
+  labels provisional paths as approval pending. `scan --smart --interactive`
+  adds in-memory recommendation review on a terminal. The classifications
+  apply only to that preview.
 - `organize --smart` offers recommendation review on a terminal by default,
   including with `--dry-run`. The `--interactive` flag is redundant here.
   Dry run prints the validated plan without a movement prompt, directory
@@ -1040,34 +1043,43 @@ legacy manual review keep their behavior when `--smart` is omitted.
   organization run requires a terminal even if its plan includes Ready
   files from automatic classification. Each invocation has its own review.
 
-Directory discovery, filename classification, and the existing first-three-page
-PDF course check run first. Smart analysis considers eligible PDF, TXT, and MD
-files with incomplete or ambiguous classification first, then checks complete
-classifications for evidence the filename classifier may have missed. Within
-each group it uses source-relative path order. The fast path retains a complete
-lecture slide classification with a simple `COURSE lecture NUMBER` stem
-(space, hyphen, or underscore separators, case-insensitive, 1–3 digits) when
-the initial pass found no ambiguity. Other allowlisted academic formats keep
-their normal classification. Hidden, excluded, unreadable, linked, or
-unsupported sources cannot enter the plan through a recommendation.
+Directory discovery and filename classification run first. Smart analysis
+considers eligible PDF, TXT, and MD files with incomplete or ambiguous
+classification first. Within each group it uses source-relative path order.
+Simple `COURSE lecture NUMBER` text files retain their automatic fast path.
+Simple PDF lecture names retain automatic classification when bounded analysis
+agrees. Other allowlisted academic formats keep their normal classification.
 
-Deeper analysis takes up to 24 candidates and 96 MiB of combined candidate
-input size per invocation, with the existing 20 MiB cap on each candidate.
-The input budget counts a candidate's size once, including attempts that fail.
-A candidate exceeding the remaining byte allowance can be skipped while a
-later smaller one fits. Files skipped for a limit are identified and held for
-review. Discovery, initial PDF course inspection, and duplicate and homework
-hashing use their existing workflows outside this deeper analysis budget.
+Smart analysis takes up to 24 candidates and 160 MiB of combined candidate
+input per invocation. The per-file limits are 50 MiB for PDFs and 20 MiB for
+text and Markdown. The aggregate increase from 96 MiB accommodates three PDFs
+at the new cap or five around 29 MiB. Each attempt counts its input size once.
+A later smaller file can still fit after a large file is skipped. Explicit
+legacy pre-inspection and duplicate and homework hashing have separate workflows.
 
-One engine reuses safe in-memory course profiles and allows up to three
-reference builds. Exact SHA-256 copies of each candidate are excluded from
-similarity. If a reusable profile snapshot could contain the candidate and
-the build limit prevents a new one, course similarity is skipped and reported.
-Similarity can abstain when references are sparse or scores are too close.
-Explicit registered course evidence takes precedence over similarity, with
-conflicting explicit courses requiring review. Extraction uses bounded samples
-and can miss evidence outside them. PDF parsing has no hard decoded-memory
-or CPU bound. No OCR is performed.
+Explicit registered course evidence from the filename, sampled text, legacy
+inspection, and metadata takes precedence over course similarity. Competing
+explicit courses require review. For material, numbered title headings are strong
+evidence. A reliable filename number can fill a gap for its own material type.
+Different explicit numbers remain open. The bounded PDF sample includes early
+pages for title and publication details, body pages, and back matter. Book
+recognition uses multiple complementary signals such as publication information,
+prefaces, contents, and chapter structure.
+
+With no explicit course, similarity first compares the candidate with course
+centroids. Up to 16 distinct sampled passages can add evidence based on both
+centroid and individual reference document matches. A close result can be
+resolved when at least two distinct passages decisively support the centroid
+leader using distinctive vocabulary. Passages decisively supporting different
+courses trigger abstention. Similarity scores are heuristic, and sparse profiles,
+mixed topics, or missing text can leave the course open.
+
+An engine reuses in-memory active-quarter profiles and allows three builds per
+smart batch. Exact SHA-256 candidate copies are excluded. Edited copies, re-encoded
+PDFs, and shared passages can still inflate similarity. If a needed replacement
+build exceeds the batch allowance, the scan reports the similarity skip.
+Extraction can miss evidence outside sampled pages. PDF parsing has no hard
+decoded-memory or CPU bound. No OCR is performed.
 
 At the review prompt, use `bulk` to accept complete, conflict-free
 recommendations that still match their analyzed source. Use `inspect N` for
@@ -1127,13 +1139,15 @@ profile snapshot can be shared until a candidate matches a retained sample.
 That candidate gets its own bounded build so the excluded sample can be
 replaced when other references are available.
 
-Per candidate, the byte limit for content analysis and full hashing is 20 MiB.
-Text extraction reads up to 1 MiB and returns up to 200,000 characters.
-PDF extraction samples at most 12 pages, with a separate legacy inspection
-of the first three pages. Reference builds inspect at most 12 courses and,
-per course, consider at most 256 entries per category, inspect at most 24
-documents, budget 32 MiB of input, and retain at most 8 samples of 12,000
-characters each. Similarity fits a candidate-specific model with up to
+Candidate extraction and full hashing allow PDFs up to 50 MiB and text or
+Markdown up to 20 MiB. Text extraction reads up to 1 MiB. Extraction returns
+up to 200,000 characters. A long PDF sample uses the first five pages, five
+distributed body pages, and the last two pages. Legacy PDF inspection retains
+its separate 20 MiB and three-page limits. Reference builds inspect up to 12
+courses, consider up to 256 entries per category and 24 documents per course,
+and sample categories in round-robin order. Each course can use up to 32 MiB of
+reference input and keep up to eight samples of 12,000 characters each. The
+course budget can exclude a PDF that would fit the candidate limit. Similarity fits a candidate-specific model with up to
 16,000 vocabulary terms. A large batch still needs its own aggregate work
 budget. In-process PDF parsing can exceed the input bounds in decoded memory
 and CPU time, and reads may update filesystem access times.

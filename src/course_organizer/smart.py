@@ -8,9 +8,17 @@ from rich.console import Console
 
 from course_organizer.classifier import MaterialType
 from course_organizer.config import Config
-from course_organizer.content import MAX_DOCUMENT_BYTES, document_format
+from course_organizer.content import (
+    DocumentFormat,
+    document_byte_limit,
+    document_format,
+)
 from course_organizer.manual import ReviewStopped
-from course_organizer.recommendation import RecommendationEngine, RecommendationResult
+from course_organizer.recommendation import (
+    RecommendationEngine,
+    RecommendationResult,
+    RecommendationStatus,
+)
 from course_organizer.recommendation_review import (
     review_recommendations,
     show_recommendation_summary,
@@ -25,7 +33,7 @@ from course_organizer.scanner import (
 )
 
 MAX_BATCH_CANDIDATES = 24
-MAX_BATCH_INPUT_BYTES = 96 * 1024 * 1024
+MAX_BATCH_INPUT_BYTES = 160 * 1024 * 1024
 MAX_BATCH_PROFILE_BUILDS = 3
 
 _ELIGIBLE = frozenset({ScanStatus.READY, ScanStatus.COLLISION, ScanStatus.NEEDS_REVIEW})
@@ -72,7 +80,7 @@ def smart_scan(
     engine = RecommendationEngine(config, max_profile_builds=MAX_BATCH_PROFILE_BUILDS)
     entries = list(scan.entries)
     candidates: dict[int, RecommendationResult] = {}
-    input_bytes = 0
+    input_bytes = analyzed = 0
     ordered_indices = sorted(
         range(len(entries)),
         key=lambda index: entries[index].status is not ScanStatus.NEEDS_REVIEW,
@@ -89,9 +97,11 @@ def smart_scan(
                 status=ScanStatus.ERROR,
             )
             continue
-        # An ambiguous legacy PDF result is incomplete and cannot use the fast path.
-        supported = document_format(entry.source_path) is not None
-        if not supported or _straightforward(entry):
+        # PDFs must fit the analysis budget even when the filename is complete.
+        file_format = document_format(entry.source_path)
+        if file_format is None or (
+            file_format is not DocumentFormat.PDF and _straightforward(entry)
+        ):
             evidence = entry.automatic_evidence
             if evidence and evidence.classification.complete:
                 # Refresh provisional collisions before checking the final set of targets.
@@ -100,21 +110,21 @@ def smart_scan(
                     evidence.classification,
                     config,
                 )
-            elif not supported:
+            elif file_format is None:
                 entries[index] = _hold(
                     entry,
                     "Smart content extraction is unavailable for this extension. "
                     + entry.explanation,
                 )
             continue
-        if identity.size > MAX_DOCUMENT_BYTES:
+        if identity.size > document_byte_limit(file_format):
             entries[index] = _hold(
                 entry,
                 "Smart analysis skipped: document exceeds the per-file byte limit.",
             )
             continue
         if (
-            len(candidates) >= MAX_BATCH_CANDIDATES
+            analyzed >= MAX_BATCH_CANDIDATES
             or input_bytes + identity.size > MAX_BATCH_INPUT_BYTES
         ):
             entries[index] = _hold(
@@ -123,13 +133,22 @@ def smart_scan(
             )
             continue
         input_bytes += identity.size
-        candidates[index] = engine.recommend(
+        analyzed += 1
+        result = engine.recommend(
             entry.source_path,
             expected_identity=identity,
             scanned_pdf=entry.automatic_evidence.content
             if entry.automatic_evidence
             else None,
         )
+
+        if (
+            _straightforward(entry)
+            and result.status is RecommendationStatus.COMPLETE
+            and result.proposed_classification == entry.classification
+        ):
+            continue
+        candidates[index] = result
 
     if candidates and review:
         reviewed = review_recommendations(
@@ -156,9 +175,16 @@ def smart_scan(
     elif candidates:
         show_recommendation_summary(tuple(candidates.values()), console)
         for index, result in candidates.items():
-            entries[index] = _hold(
-                entries[index],
-                f"Proposed recommendation ({result.status.value.replace('_', ' ')}). Classification approval pending.",
+            entries[index] = replace(
+                _hold(
+                    entries[index],
+                    f"Recommendation {result.status.value.replace('_', ' ')}.\nClassification approval pending",
+                ),
+                provisional_destination=(
+                    result.proposed_relative_destination
+                    if result.status is RecommendationStatus.COMPLETE
+                    else None
+                ),
             )
     finalized = finalize_scan(
         scan.source_directory,

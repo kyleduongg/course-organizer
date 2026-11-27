@@ -40,6 +40,7 @@ def make_pdf(
     *,
     password: str | None = None,
     metadata: dict[str, str] | None = None,
+    attachment_size: int = 0,
 ) -> Path:
     writer = PdfWriter()
     for text in texts:
@@ -63,6 +64,8 @@ def make_pdf(
         page[NameObject("/Contents")] = writer._add_object(stream)
     if metadata:
         writer.add_metadata(metadata)
+    if attachment_size:
+        writer.add_attachment("synthetic-padding.bin", bytes(attachment_size))
     if password is not None:
         writer.encrypt(password)
     writer.write(path)
@@ -419,7 +422,7 @@ def test_extract_long_pdf(tmp_path: Path) -> None:
     result = extract_document(path)
     assert result.status is ExtractionStatus.SUCCESS
     assert result.page_count == 50 and result.pages_inspected == MAX_SAMPLED_PAGES
-    assert result.inspected_pages == (1, 2, 6, 11, 16, 21, 26, 30, 35, 40, 45, 50)
+    assert result.inspected_pages == (1, 2, 3, 4, 5, 6, 14, 23, 31, 40, 49, 50)
     assert result.text.split("\n\n") == [
         f"Page marker {n}" for n in result.inspected_pages
     ]

@@ -394,3 +394,38 @@ def test_candidate_exclusion_and_read_only_workflow(
     assert result.ranked_similarities[1].similarity == 0
     assert snapshot() == before
     assert not caplog.records
+
+
+def test_section_fallback_discriminates_overlapping_courses():
+    common = " ".join(
+        "shared" + "".join(chars) for chars in product(ascii_lowercase[:16], repeat=2)
+    )
+    first_section = "Isotonic monotonic calibration reliability binning probability"
+    second_section = "Conformal exchangeability quantile coverage intervals residuals"
+    rival_section = (
+        "Seasonality autoregressive forecasting lagged autocorrelation smoothing"
+    )
+    references = (
+        profile(FIRST, common, first_section, second_section),
+        profile(SECOND, common, rival_section),
+    )
+    candidate = extract(f"{common}\n\n{first_section}\n\n{second_section}")
+    result = predict_course(candidate, references)
+    assert result.margin is not None and 0 <= result.margin < similarity.MIN_MARGIN
+    assert result.recommended_course == FIRST
+    assert "sections" in result.explanation
+
+    mixed = replace(candidate, text=candidate.text + "\n\n" + rival_section)
+    prediction = predict_course(mixed, references)
+    assert prediction.status is PredictionStatus.AMBIGUOUS
+    assert prediction.recommended_course is None
+    assert "sections" in prediction.explanation
+
+    unrelated = extract(
+        "Basalt erosion deposits sedimentary strata near volcanic calderas.\n\n"
+        "Glaciers excavate valleys and transport granite boulders across moraines."
+    )
+    assert (
+        predict_course(unrelated, references).status
+        is PredictionStatus.INSUFFICIENT_OVERLAP
+    )

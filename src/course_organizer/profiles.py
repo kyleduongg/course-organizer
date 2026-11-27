@@ -11,9 +11,9 @@ from pathlib import Path
 
 from course_organizer.config import Config, normalize_course, validate_quarter
 from course_organizer.content import (
-    MAX_DOCUMENT_BYTES,
     DocumentFormat,
     ExtractionStatus,
+    document_byte_limit,
     document_format,
     extract_document,
 )
@@ -262,7 +262,9 @@ def _build_course(
         inspected += 1
         path = root / document.relative_path
         size = document.identity.size
-        if size > MAX_DOCUMENT_BYTES:
+        file_format = document_format(document.relative_path)
+        assert file_format is not None
+        if size > document_byte_limit(file_format):
             failures[ExtractionStatus.TOO_LARGE] += 1
             continue
         if budgeted + size > MAX_INPUT_BYTES_PER_COURSE:
