@@ -4,7 +4,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -46,6 +46,7 @@ class Config:
 
     active_quarter: str
     destination: Path
+    configured_destination: Path = field(compare=False, repr=False)
     quarters: dict[str, list[str]]
 
     def __init__(
@@ -57,7 +58,9 @@ class Config:
         quarters: Mapping[str, object] | None = None,
     ) -> None:
         self.active_quarter = validate_quarter(quarter)
-        self.destination = destination.expanduser().resolve()
+        # The lecture inventory checks configured components before following any links.
+        self.configured_destination = destination.expanduser().absolute()
+        self.destination = self.configured_destination.resolve()
         if quarters is None:
             quarters = {quarter: [] if courses is None else courses}
         elif courses is not None:

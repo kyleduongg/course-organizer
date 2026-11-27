@@ -15,6 +15,17 @@ from course_organizer.classifier import (
 )
 from course_organizer.config import Config, normalize_course, validate_quarter
 
+LECTURES_DIRECTORY = "Lectures"
+LECTURE_PREFIX = "Lecture"
+LECTURE_ROLE_STEMS = {
+    MaterialType.LECTURE: "slides",
+    MaterialType.TRANSCRIPT: "transcript",
+}
+
+
+def lecture_directory_name(number: int) -> str:
+    return f"{LECTURE_PREFIX}{number:02d}"
+
 
 @dataclass(frozen=True)
 class NamingResult:
@@ -76,8 +87,6 @@ def generate_destination(
         return unavailable("Unsupported academic file extension.")
     kind = result.material_type
     numbered = {
-        MaterialType.LECTURE: ("Lectures", "Lecture", "slides"),
-        MaterialType.TRANSCRIPT: ("Lectures", "Lecture", "transcript"),
         MaterialType.HOMEWORK: ("Homework", "Homework", "homework"),
         MaterialType.HOMEWORK_SOLUTIONS: ("Homework", "Homework", "solutions"),
         MaterialType.PRACTICE_EXAM: ("Exams", "Exam", "practice"),
@@ -85,7 +94,15 @@ def generate_destination(
         MaterialType.EXAM: ("Exams", "Exam", "exam"),
     }
     number = result.material_number
-    if kind in numbered:
+    if kind in LECTURE_ROLE_STEMS:
+        if number is None or number <= 0:
+            return unavailable("A reliable positive material number is required.")
+        tail = Path(
+            LECTURES_DIRECTORY,
+            lecture_directory_name(number),
+            LECTURE_ROLE_STEMS[kind] + extension,
+        )
+    elif kind in numbered:
         if number is None or number <= 0:
             return unavailable("A reliable positive material number is required.")
         directory, prefix, stem = numbered[kind]

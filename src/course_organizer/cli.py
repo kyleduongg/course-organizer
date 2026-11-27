@@ -2,6 +2,7 @@
 
 import signal
 import sys
+from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
 from threading import current_thread, main_thread
@@ -10,6 +11,7 @@ from typing import Annotated
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from course_organizer.config import (
     Config,
@@ -22,6 +24,12 @@ from course_organizer.config import (
     validate_quarter,
 )
 from course_organizer.duplicates import DuplicateEvidence, MatchKind
+from course_organizer.pairing import (
+    PairingReport,
+    PairingStatus,
+    inventory_lectures,
+    project_lectures,
+)
 
 app = typer.Typer(
     help="Organize academic files by quarter, course, and material type.",
@@ -296,6 +304,99 @@ def preview(
     typer.echo("No files have been modified.")
 
 
+def _print_pairs(
+    console: Console, report: PairingReport, *, projected: bool = False
+) -> None:
+    table = Table(title=f"Lecture pairs · {report.quarter}")
+    table.add_column("Course", overflow="fold")
+    table.add_column("Lecture", justify="right")
+    table.add_column("Slides", overflow="fold")
+    table.add_column("Transcript", overflow="fold")
+    table.add_column("Pairing status", min_width=20)
+    existing_counts: Counter[PairingStatus] = Counter()
+    projected_counts: Counter[PairingStatus] = Counter()
+    newly_complete = 0
+    for lecture in report.lectures:
+        existing = lecture.existing_status
+        status = existing.value if existing is not None else "No existing materials"
+        if existing is not None:
+            existing_counts[existing] += 1
+        if projected:
+            projection = lecture.projected_status
+            projected_counts[projection] += 1
+            status = f"Existing · {status}\nProjected · {projection.value}"
+            if (
+                projection is PairingStatus.PAIRED
+                and existing is not PairingStatus.PAIRED
+            ):
+                newly_complete += 1
+        table.add_row(
+            lecture.key.course,
+            str(lecture.key.number),
+            Text(_pair_paths(lecture.existing_slides, lecture.proposed_slides)),
+            Text(
+                _pair_paths(lecture.existing_transcripts, lecture.proposed_transcripts)
+            ),
+            Text(status),
+        )
+    if report.lectures:
+        console.print(table)
+    else:
+        console.print("No relevant lecture materials found.")
+    for issue in report.issues:
+        console.print(Text(f"{issue.path}: {issue.explanation}"))
+    for lecture in report.lectures:
+        for issue in (*lecture.issues, *lecture.projection_issues):
+            if issue not in report.issues:
+                console.print(Text(f"{issue.path}: {issue.explanation}"))
+
+    def totals(counts: Counter[PairingStatus]) -> str:
+        incomplete = (
+            counts[PairingStatus.MISSING_SLIDES]
+            + counts[PairingStatus.MISSING_TRANSCRIPT]
+        )
+        conflicts = counts[PairingStatus.REVIEW] + len(report.issues)
+        return (
+            f"Complete pairs: {counts[PairingStatus.PAIRED]} | "
+            f"Incomplete pairs: {incomplete} | Conflicts or errors: {conflicts}"
+        )
+
+    console.print(f"Lectures discovered: {len(report.lectures)}")
+    console.print(f"Existing · {totals(existing_counts)}")
+    if projected:
+        console.print(f"Projected · {totals(projected_counts)}")
+        console.print(f"Pairs that would become complete: {newly_complete}")
+
+
+def _pair_paths(existing: tuple[Path, ...], proposed: tuple[Path, ...]) -> str:
+    return (
+        "\n".join(
+            [f"Existing · {path.name}" for path in existing]
+            + [f"Proposed · {path.name}" for path in proposed]
+        )
+        or "—"
+    )
+
+
+@app.command()
+def lectures(
+    quarter: Annotated[
+        str | None, typer.Option("--quarter", help="Registered quarter.")
+    ] = None,
+    course: Annotated[
+        str | None, typer.Option("--course", help="Registered course.")
+    ] = None,
+) -> None:
+    """Report existing lecture slide and transcript pairs."""
+    config = require_config()
+    try:
+        report = inventory_lectures(config, quarter=quarter, course=course)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _print_pairs(Console(), report)
+
+
 @app.command()
 def scan(
     directory: Annotated[Path, typer.Argument(help="Source directory to scan.")],
@@ -313,10 +414,12 @@ def scan(
     interactive: Annotated[
         bool, typer.Option("--interactive", help="Review incomplete classifications.")
     ] = False,
+    show_pairs: Annotated[
+        bool,
+        typer.Option("--show-pairs", help="Show existing and projected lecture pairs."),
+    ] = False,
 ) -> None:
     """Preview organization for files in a directory."""
-    from rich.text import Text
-
     from course_organizer.file_classifier import DetectionSource
     from course_organizer.scanner import ScanError, scan_directory
 
@@ -390,6 +493,8 @@ def scan(
             for status, count in result.summary.counts.items()
         )
     )
+    if show_pairs:
+        _print_pairs(console, project_lectures(config, result.entries), projected=True)
     typer.echo("No files have been modified.")
 
 
@@ -437,6 +542,10 @@ def organize(
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Show the plan without confirmation or writes."),
+    ] = False,
+    show_pairs: Annotated[
+        bool,
+        typer.Option("--show-pairs", help="Show existing and projected lecture pairs."),
     ] = False,
 ) -> None:
     """Preview a plan and move eligible files only after terminal approval."""
@@ -487,6 +596,10 @@ def organize(
                 typer.echo(f"  {detail}")
         if check_duplicates:
             typer.echo(f"Duplicate: {result.summary.counts[ScanStatus.DUPLICATE]}")
+        if show_pairs:
+            _print_pairs(
+                Console(), project_lectures(config, plan.entries), projected=True
+            )
         if not ready:
             typer.echo("Nothing can be moved. No Ready files.")
             return

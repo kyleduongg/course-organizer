@@ -673,3 +673,107 @@ assert events[2]["manual_fields"] == ["course"]
 PYTHON
 )
 ```
+
+## Lecture and transcript pairing
+
+```bash
+uv run course-organizer lectures
+uv run course-organizer lectures --course 'dsc 140a'
+uv run course-organizer lectures --quarter fall2026
+uv run course-organizer lectures --quarter fall2026 --course DSC140A
+uv run course-organizer scan /path/to/source --show-pairs
+uv run course-organizer organize /path/to/source --show-pairs --dry-run
+uv run course-organizer scan /path/to/source --recursive --inspect-content --interactive --check-duplicates --show-pairs
+```
+
+`lectures` inventories the active quarter by default. An explicit quarter must
+be registered and leaves the active quarter as it was. The course filter
+normalizes the code and checks the selected quarter's registrations.
+
+A lecture is identified by quarter, course, and lecture number. Its standardized
+location is `QUARTER/COURSE/Lectures/LectureNN/`, with `slides` and `transcript`
+basenames and any supported academic extension. The inventory checks filenames,
+file types, and readability. It reads no file contents and makes no changes.
+It skips hidden paths, empty lecture directories, and unrelated files and
+folders. Missing lecture numbers produce no rows because the expected lecture
+schedule is unknown.
+
+- **Paired** means one slide file and one transcript are available.
+- **Missing slides** means only the transcript is available.
+- **Missing transcript** means only the slides are available.
+- **Review required** covers multiple candidates, unsafe or inaccessible paths,
+  unsupported files using a lecture role basename, and proposals with
+  unresolved conflicts. Lecture paths use the canonical directory spelling.
+  Directory case conflicts and other inventory errors without a known lecture
+  number appear below the table and count toward the conflict or error total.
+
+With `--show-pairs`, **Existing** describes the inventory, and **Projected**
+shows what would be available if the Ready files were organized successfully.
+Scan uses the results after any interactive review and duplicate checks.
+Organize uses its final plan and reports the projection before approval or
+movement. A Duplicate never supplies a proposed file. An independently verified
+existing copy can still supply its role. Other excluded files cannot supply a
+role either. Scan and organize continue to show the underlying duplicate and
+collision evidence. A source with no reliable course or lecture number cannot
+be assigned to a pairing row. Pairing does not change eligibility, require
+both roles for a move, or record anything in operation history.
+
+### Manual pairing verification
+
+Run from the repository root. The commands use synthetic contents and temporary
+settings and leave all incoming files in place.
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  export COURSE_ORGANIZER_CONFIG="$scratch/config.json"
+  co() { uv run course-organizer "$@"; }
+
+  academic="$scratch/Academic"
+  co init --quarter fall2026 --destination "$academic"
+  co course add DSC140A
+  co course add COGS109
+  co quarter new winter2027
+  co course add DSC140A
+  co quarter set fall2026
+
+  material() {
+    mkdir -p -- "$(dirname -- "$1")"
+    printf '%s\n' "$2" > "$1"
+  }
+  fall="$academic/fall2026/DSC140A/Lectures"
+  material "$fall/Lecture01/slides.pptx" 'synthetic slides'
+  material "$fall/Lecture01/transcript.md" 'synthetic transcript'
+  material "$fall/Lecture02/slides.pdf" 'matching slide bytes'
+  material "$fall/Lecture03/transcript.txt" 'synthetic transcript'
+  material "$academic/fall2026/COGS109/Lectures/Lecture01/transcript.txt" 'other course'
+  material "$academic/winter2027/DSC140A/Lectures/Lecture01/transcript.txt" 'other quarter'
+
+  co lectures
+  co lectures --course 'dsc 140a'
+  co lectures --quarter winter2027 --course DSC140A
+  co quarter list
+
+  inbox="$scratch/inbox"
+  material "$inbox/DSC140A-Lecture8 (1).pdf" 'incoming lecture 8 slides'
+  material "$inbox/en-Lecture 8 - November 16th 2026 - DSC 140A.txt" 'incoming lecture 8 transcript'
+  material "$inbox/DSC140A transcript lecture 2.txt" 'incoming lecture 2 transcript'
+  co scan "$inbox" --show-pairs
+  co organize "$inbox" --show-pairs --dry-run
+
+  material "$inbox/DSC140A lecture 2.pdf" 'matching slide bytes'
+  material "$inbox/DSC140A lecture 3.pdf" 'slide version A'
+  material "$inbox/DSC140A lecture 3 (1).pdf" 'slide version B'
+  co organize "$inbox" --check-duplicates --show-pairs --dry-run
+)
+```
+
+Fall DSC140A Lecture 1 is paired, Lecture 2 is missing its transcript, and
+Lecture 3 is missing its slides. COGS109 Lecture 1 and Winter DSC140A Lecture 1
+each have their own row in the corresponding inventory. `quarter list` still
+marks Fall active after the Winter query. The first scan and dry run project
+newly complete pairs for DSC140A Lectures 2 and 8. The final dry run excludes
+the duplicate Lecture 2 slide while counting the existing copy. The two
+different incoming Lecture 3 slide files collide, so Lecture 3 requires review.
