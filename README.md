@@ -4,6 +4,8 @@ Course Organizer is a command-line tool that sorts academic files by quarter,
 course, and material type. It uses filenames and local document contents to
 suggest where files belong, then lets you review the plan before moving them.
 
+[Course Organizer website](https://kyleduongg.github.io/course-organizer/)
+
 ## Motivation
 
 A Downloads folder can fill up with slides, transcripts, and assignments whose
@@ -30,11 +32,19 @@ related materials together.
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and have
 Git available. Course Organizer requires Python 3.11 or newer.
 
-**GitHub URL placeholder.** Replace `<owner>` in this command once the public
-repository URL is available.
+Run these commands inside a uv-managed Python project:
 
 ```bash
-uv tool install "git+https://github.com/<owner>/course-organizer.git"
+uv add "git+https://github.com/kyleduongg/course-organizer.git"
+uv run course-organizer --help
+```
+
+Prefix the examples below with `uv run` when using a uv-managed project.
+
+To install Course Organizer as a standalone command:
+
+```bash
+uv tool install "git+https://github.com/kyleduongg/course-organizer.git"
 course-organizer --help
 ```
 
