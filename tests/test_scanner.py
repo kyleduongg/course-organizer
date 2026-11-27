@@ -258,6 +258,7 @@ def test_batch_collisions_and_summary(source: Path, config: Config) -> None:
         ScanStatus.NEEDS_REVIEW: 1,
         ScanStatus.UNSUPPORTED: 1,
         ScanStatus.COLLISION: 4,
+        ScanStatus.DUPLICATE: 0,
         ScanStatus.SKIPPED: 1,
         ScanStatus.ERROR: 0,
     }

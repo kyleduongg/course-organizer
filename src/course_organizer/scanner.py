@@ -2,13 +2,20 @@
 
 import os
 import stat
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
+from typing import NamedTuple
 
 from course_organizer.classifier import ACADEMIC_EXTENSIONS, ClassificationResult
 from course_organizer.config import Config, config_path
+from course_organizer.duplicates import (
+    Candidate,
+    DuplicateEvidence,
+    MatchKind,
+    compare_duplicates,
+)
 from course_organizer.file_classifier import (
     DetectionSource,
     FileClassificationResult,
@@ -28,6 +35,7 @@ class ScanStatus(str, Enum):
     NEEDS_REVIEW = "Needs review"
     UNSUPPORTED = "Unsupported"
     COLLISION = "Collision"
+    DUPLICATE = "Duplicate"
     SKIPPED = "Skipped"
     ERROR = "Error"
 
@@ -49,6 +57,7 @@ class ScanEntry:
     automatic_evidence: FileClassificationResult | None = None
     manual_fields: tuple[str, ...] = ()
     source_identity: FileIdentity | None = None
+    duplicate_evidence: tuple[DuplicateEvidence, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -63,6 +72,7 @@ class ScanResult:
     entries: tuple[ScanEntry, ...]
     summary: ScanSummary
     root_identity: tuple[int, int] | None = None
+    check_duplicates: bool = False
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -101,10 +111,16 @@ def _children(directory: Path) -> list[Path]:
     return list(directory.iterdir())
 
 
-def _destination_issue(root: Path, relative: Path) -> tuple[ScanStatus, str] | None:
+class _DestinationIssue(NamedTuple):
+    status: ScanStatus
+    explanation: str
+    occupant: Path | None = None
+
+
+def _destination_issue(root: Path, relative: Path) -> _DestinationIssue | None:
     """Check the actual directory entries, including case variants and links."""
     if relative.is_absolute() or not relative.parts or ".." in relative.parts:
-        return ScanStatus.ERROR, "Unsafe destination path."
+        return _DestinationIssue(ScanStatus.ERROR, "Unsafe destination path.")
     try:
         for parent in (*reversed(root.parents), root):
             try:
@@ -112,7 +128,9 @@ def _destination_issue(root: Path, relative: Path) -> tuple[ScanStatus, str] | N
             except FileNotFoundError:
                 return None
             if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-                return ScanStatus.ERROR, f"Unsafe destination directory: {parent}"
+                return _DestinationIssue(
+                    ScanStatus.ERROR, f"Unsafe destination directory: {parent}"
+                )
 
         parent = root
         for index, part in enumerate(relative.parts):
@@ -124,21 +142,24 @@ def _destination_issue(root: Path, relative: Path) -> tuple[ScanStatus, str] | N
             if not matches:
                 return None
             if index == len(relative.parts) - 1:
-                return (
+                return _DestinationIssue(
                     ScanStatus.COLLISION,
                     f"Destination is already occupied in {parent}.",
+                    matches[0] if len(matches) == 1 else None,
                 )
             if len(matches) > 1:
-                return (
+                return _DestinationIssue(
                     ScanStatus.ERROR,
                     f"Ambiguous destination parent: {parent / part}",
                 )
             parent = matches[0]
             info = parent.lstat()
             if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-                return ScanStatus.ERROR, f"Unsafe destination parent: {parent}"
+                return _DestinationIssue(
+                    ScanStatus.ERROR, f"Unsafe destination parent: {parent}"
+                )
     except (OSError, ScanError) as exc:
-        return ScanStatus.ERROR, f"Cannot check destination: {exc}"
+        return _DestinationIssue(ScanStatus.ERROR, f"Cannot check destination: {exc}")
     return None
 
 
@@ -205,7 +226,9 @@ def propose_destination(
         explanation = proposal.explanation or "Cannot generate a safe destination."
     else:
         issue = _destination_issue(config.destination, relative)
-        status, explanation = issue or (ScanStatus.READY, entry.explanation)
+        status, explanation, _ = issue or _DestinationIssue(
+            ScanStatus.READY, entry.explanation
+        )
     return replace(
         entry,
         classification=classification,
@@ -254,6 +277,7 @@ def scan_directory(
     *,
     recursive: bool = False,
     inspect_content: bool = False,
+    check_duplicates: bool = False,
 ) -> ScanResult:
     """Build a read-only snapshot for the active quarter."""
     try:
@@ -367,37 +391,174 @@ def scan_directory(
 
     entries.sort(key=lambda entry: entry.source_path.relative_to(root).as_posix())
     return replace(
-        finalize_scan(root, entries, files_examined),
+        finalize_scan(
+            root,
+            entries,
+            files_examined,
+            duplicate_config=config if check_duplicates else None,
+        ),
         root_identity=(root_info.st_dev, root_info.st_ino),
     )
 
 
 def finalize_scan(
-    root: Path, entries: list[ScanEntry], files_examined: int
+    root: Path,
+    entries: list[ScanEntry],
+    files_examined: int,
+    *,
+    duplicate_config: Config | None = None,
 ) -> ScanResult:
     """Mark shared destinations and rebuild counts for the current proposals."""
-    batch_reason = "Multiple source files target this destination."
-    targets = Counter(
-        str(entry.relative_destination).casefold()
-        for entry in entries
-        if entry.relative_destination is not None
-    )
-    for index, entry in enumerate(entries):
-        if (
-            entry.relative_destination is not None
-            and targets[str(entry.relative_destination).casefold()] > 1
-        ):
-            reason = batch_reason
-            if entry.status is ScanStatus.COLLISION:
-                if entry.explanation.startswith(batch_reason):
-                    continue
-                reason += " " + entry.explanation
-            entries[index] = replace(
-                entry, status=ScanStatus.COLLISION, explanation=reason
-            )
+    if duplicate_config is not None:
+        entries = _apply_duplicate_checks(entries, duplicate_config)
+    else:
+        batch_reason = "Multiple source files target this destination."
+        targets = Counter(
+            str(entry.relative_destination).casefold()
+            for entry in entries
+            if entry.relative_destination is not None
+        )
+        for index, entry in enumerate(entries):
+            if (
+                entry.relative_destination is not None
+                and targets[str(entry.relative_destination).casefold()] > 1
+            ):
+                reason = batch_reason
+                if entry.status is ScanStatus.COLLISION:
+                    if entry.explanation.startswith(batch_reason):
+                        continue
+                    reason += " " + entry.explanation
+                entries[index] = replace(
+                    entry, status=ScanStatus.COLLISION, explanation=reason
+                )
     counts = Counter(entry.status for entry in entries)
     return ScanResult(
         root,
         tuple(entries),
         ScanSummary(files_examined, {status: counts[status] for status in ScanStatus}),
+        check_duplicates=duplicate_config is not None,
     )
+
+
+def _apply_duplicate_checks(
+    entries: list[ScanEntry], config: Config
+) -> list[ScanEntry]:
+    candidates = []
+    groups: dict[str, list[ScanEntry]] = defaultdict(list)
+    occupied: dict[str, _DestinationIssue | None] = {}
+    proposals: dict[str, Path] = {}
+    for entry in entries:
+        relative = entry.relative_destination
+        target = relative.as_posix().casefold() if relative is not None else None
+        if target is not None:
+            groups[target].append(entry)
+            if target not in occupied:
+                assert relative is not None
+                proposals[target] = relative
+                occupied[target] = _destination_issue(config.destination, relative)
+        if entry.source_identity is not None and entry.status in {
+            ScanStatus.READY,
+            ScanStatus.COLLISION,
+            ScanStatus.DUPLICATE,
+            ScanStatus.NEEDS_REVIEW,
+        }:
+            issue = occupied.get(target) if target is not None else None
+            candidates.append(
+                Candidate(
+                    entry.source_path,
+                    entry.source_identity,
+                    target,
+                    issue.occupant if issue else None,
+                )
+            )
+
+    comparisons = compare_duplicates(candidates)
+    changed_targets = {
+        target
+        for target, relative in proposals.items()
+        if _destination_issue(config.destination, relative) != occupied[target]
+    }
+    group_results: dict[str, tuple[bool, bool]] = {}
+    for target, group in groups.items():
+        verified = [
+            (entry.source_identity.size, comparison.source_digest)
+            for entry in group
+            if entry.source_identity is not None
+            and (comparison := comparisons.get(entry.source_path)) is not None
+            and comparison.source_error is None
+        ]
+        differs = (
+            len({size for size, _ in verified}) > 1
+            or len({digest for _, digest in verified if digest is not None}) > 1
+        )
+        identical = (
+            len(group) > 1
+            and len(verified) == len(group)
+            and len(set(verified)) == 1
+            and verified[0][1] is not None
+        )
+        group_results[target] = identical, differs
+
+    updated = []
+    for entry in entries:
+        comparison = comparisons.get(entry.source_path)
+        if comparison is None:
+            updated.append(entry)
+            continue
+        status, reason = entry.status, entry.explanation
+        relative = entry.relative_destination
+        evidence = comparison.evidence
+        if comparison.source_error:
+            status, reason = (
+                ScanStatus.ERROR,
+                "Cannot verify source for duplicate detection.",
+            )
+        elif relative is not None:
+            target = relative.as_posix().casefold()
+            issue = occupied[target]
+            identical, differs = group_results[target]
+            if target in changed_targets:
+                status, reason = (
+                    ScanStatus.ERROR,
+                    "Destination changed during comparison. Scan again.",
+                )
+                evidence = tuple(
+                    item for item in evidence if item.kind is MatchKind.SOURCE
+                )
+            elif issue and issue.status is ScanStatus.ERROR:
+                status, reason = issue[:2]
+            elif len(groups[target]) > 1:
+                status = ScanStatus.COLLISION
+                reason = "Multiple source files target this destination."
+                if identical and (issue is None or comparison.destination_matches):
+                    status = ScanStatus.DUPLICATE
+                    reason += " All sources have identical verified content."
+                elif differs:
+                    reason += " Source contents differ."
+                elif not identical:
+                    reason += " Could not verify identical content for every source."
+                if issue:
+                    reason += " " + issue.explanation
+            elif issue:
+                status, reason = issue[:2]
+                if comparison.destination_matches:
+                    status, reason = (
+                        ScanStatus.DUPLICATE,
+                        "Identical content is already present at the destination.",
+                    )
+            elif status in {ScanStatus.COLLISION, ScanStatus.DUPLICATE}:
+                status, reason = (
+                    ScanStatus.ERROR,
+                    "Previously observed destination conflict is no longer present. Scan again.",
+                )
+            if target not in changed_targets and comparison.destination_differs:
+                reason += " Source and destination contents differ."
+        updated.append(
+            replace(
+                entry,
+                status=status,
+                explanation=reason,
+                duplicate_evidence=evidence,
+            )
+        )
+    return updated

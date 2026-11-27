@@ -223,3 +223,72 @@ def test_final_counts_reflect_destination_created_at_approval(
     assert (
         target.parent.parent / "Lecture02/slides.pdf"
     ).read_bytes() == b"approved second lecture"
+
+
+@pytest.mark.parametrize("command", ["scan", "organize"])
+def test_destination_duplicate_explanation_appears_once(
+    workspace, command, monkeypatch
+):
+    source, config = workspace
+    candidate = add_file(source)
+    destination = config.destination / "fall2026/DSC190/Lectures/Lecture01/slides.pdf"
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(candidate.read_bytes())
+    monkeypatch.setenv("COLUMNS", "300")
+    args = [command, str(source), "--check-duplicates"]
+    if command == "organize":
+        args.append("--dry-run")
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert (
+        result.output.count("Identical content is already present at the destination.")
+        == 1
+    )
+    assert f"Matching file {str(destination)!r}" in result.output
+
+
+@pytest.mark.parametrize("command", ["scan", "organize"])
+def test_duplicate_check_uses_reviewed_destinations(workspace, command):
+    source, config = workspace
+    automatic = add_file(source)
+    manual = add_file(source, "lecture 1.pdf")
+    args = [
+        command,
+        str(source),
+        "--recursive",
+        "--inspect-content",
+        "--interactive",
+        "--check-duplicates",
+    ]
+    if command == "organize":
+        args.append("--dry-run")
+    result = runner.invoke(app, args, input="1\n")
+    assert result.exit_code == 0, result.output
+    assert "Duplicate: 2" in result.output
+    assert automatic.exists() and manual.exists()
+    assert not config.destination.exists()
+    assert not history_path().exists()
+
+
+@pytest.mark.skipif(
+    not MOVEMENT_SUPPORTED, reason="requires descriptor-relative movement"
+)
+def test_duplicate_aware_approval_moves_only_ready(workspace, terminal):
+    source, config = workspace
+    first = add_file(source)
+    (source / "nested").mkdir()
+    second = add_file(source / "nested")
+    ready = add_file(source, "DSC190 lecture 2.pdf")
+    result = runner.invoke(
+        app,
+        ["organize", str(source), "--recursive", "--check-duplicates"],
+        input="y\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert "Duplicate: 2" in result.output
+    assert "Move these 1 Ready files?" in result.output
+    assert first.exists() and second.exists()
+    assert not ready.exists()
+    destination = config.destination / "fall2026/DSC190/Lectures/Lecture02/slides.pdf"
+    assert destination.read_bytes() == first.read_bytes() == second.read_bytes()
+    assert history_path().exists()

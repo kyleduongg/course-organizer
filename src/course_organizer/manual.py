@@ -140,6 +140,7 @@ def review_scan(
     read: Callable[[str], str],
     write: Callable[[str], None],
     cancel_on_stop: bool = False,
+    check_duplicates: bool = False,
 ) -> ScanResult:
     """Review pending entries and return the updated in-memory scan."""
     entries = list(result.entries)
@@ -235,6 +236,11 @@ def review_scan(
             break
 
     updated = finalize_scan(
-        result.source_directory, entries, result.summary.files_examined
+        result.source_directory,
+        entries,
+        result.summary.files_examined,
+        duplicate_config=config
+        if check_duplicates or result.check_duplicates
+        else None,
     )
     return replace(updated, root_identity=result.root_identity)

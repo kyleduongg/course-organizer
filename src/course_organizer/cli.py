@@ -21,6 +21,7 @@ from course_organizer.config import (
     save_config,
     validate_quarter,
 )
+from course_organizer.duplicates import DuplicateEvidence, MatchKind
 
 app = typer.Typer(
     help="Organize academic files by quarter, course, and material type.",
@@ -305,6 +306,10 @@ def scan(
         bool,
         typer.Option("--inspect-content", help="Inspect up to three local PDF pages."),
     ] = False,
+    check_duplicates: Annotated[
+        bool,
+        typer.Option("--check-duplicates", help="Compare file contents using SHA-256."),
+    ] = False,
     interactive: Annotated[
         bool, typer.Option("--interactive", help="Review incomplete classifications.")
     ] = False,
@@ -318,7 +323,11 @@ def scan(
     config = require_config()
     try:
         result = scan_directory(
-            directory, config, recursive=recursive, inspect_content=inspect_content
+            directory,
+            config,
+            recursive=recursive,
+            inspect_content=inspect_content,
+            check_duplicates=check_duplicates and not interactive,
         )
     except ScanError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -327,7 +336,13 @@ def scan(
     if interactive:
         from course_organizer.manual import review_scan
 
-        result = review_scan(result, config, read=input, write=typer.echo)
+        result = review_scan(
+            result,
+            config,
+            read=input,
+            write=typer.echo,
+            check_duplicates=check_duplicates,
+        )
 
     console = Console()
     table = Table(title=f"Organization Preview · {config.active_quarter}")
@@ -350,6 +365,10 @@ def scan(
         status = entry.status.value
         if entry.explanation != "Classification complete.":
             status += "\n" + entry.explanation
+        for detail in _duplicate_details(
+            entry.duplicate_evidence, result.source_directory, entry.explanation
+        ):
+            status += "\n" + detail
         detection = entry.detection_source.value if entry.detection_source else ""
         if entry.manual_fields and entry.detection_source is not DetectionSource.MANUAL:
             detection = f"{detection} + Manual" if detection else "Manual"
@@ -374,6 +393,26 @@ def scan(
     typer.echo("No files have been modified.")
 
 
+def _duplicate_details(
+    evidence: tuple[DuplicateEvidence, ...], source_directory: Path, explanation: str
+) -> list[str]:
+    details = []
+    for item in evidence:
+        paths = [
+            repr(
+                str(
+                    path.relative_to(source_directory)
+                    if item.kind is MatchKind.SOURCE
+                    else path
+                )
+            )
+            for path in item.matching_paths
+        ]
+        label = "Matching file" if item.explanation == explanation else item.explanation
+        details.append(" ".join((label, *paths, *item.verification_errors)))
+    return details
+
+
 def _approval_terminal() -> bool:
     return sys.stdin.isatty()
 
@@ -387,6 +426,10 @@ def organize(
     inspect_content: Annotated[
         bool,
         typer.Option("--inspect-content", help="Inspect up to three local PDF pages."),
+    ] = False,
+    check_duplicates: Annotated[
+        bool,
+        typer.Option("--check-duplicates", help="Compare file contents using SHA-256."),
     ] = False,
     interactive: Annotated[
         bool, typer.Option("--interactive", help="Review incomplete classifications.")
@@ -404,11 +447,20 @@ def organize(
     config = require_config()
     try:
         result = scan_directory(
-            directory, config, recursive=recursive, inspect_content=inspect_content
+            directory,
+            config,
+            recursive=recursive,
+            inspect_content=inspect_content,
+            check_duplicates=check_duplicates and not interactive,
         )
         if interactive:
             result = review_scan(
-                result, config, read=input, write=typer.echo, cancel_on_stop=True
+                result,
+                config,
+                read=input,
+                write=typer.echo,
+                cancel_on_stop=True,
+                check_duplicates=check_duplicates,
             )
         plan = build_plan(result, config)
         typer.echo(f"Organization plan · {plan.settings.quarter}")
@@ -429,6 +481,12 @@ def organize(
             typer.echo(
                 f"{label}: {str(entry.source_path)!r}{target} · {entry.explanation}"
             )
+            for detail in _duplicate_details(
+                entry.duplicate_evidence, plan.source_directory, entry.explanation
+            ):
+                typer.echo(f"  {detail}")
+        if check_duplicates:
+            typer.echo(f"Duplicate: {result.summary.counts[ScanStatus.DUPLICATE]}")
         if not ready:
             typer.echo("Nothing can be moved. No Ready files.")
             return

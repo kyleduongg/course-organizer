@@ -438,6 +438,89 @@ For installation directly from GitHub, use
 `uv tool install git+https://github.com/<owner>/course-organizer.git` with the
 repository's actual owner; pypdf is a declared runtime dependency in the package.
 
+## Duplicate checking
+
+```bash
+uv run course-organizer scan /path/to/source --recursive --check-duplicates
+uv run course-organizer organize /path/to/source --recursive --check-duplicates --dry-run
+```
+
+`--check-duplicates` adds local SHA-256 comparisons to `scan` and `organize`.
+The comparison uses the current proposals. With `--interactive`, it runs after
+manual classification so that the reviewed destinations determine which files
+compete for the same path. It can also report identical content for sources
+whose proposed destination is still unresolved.
+
+- **Duplicate** means an existing destination has verified identical content,
+  or every source targeting the same path has verified identical content and
+  the destination is either free or also verified identical.
+- **Collision** means a proposed destination is occupied or shared and the
+  requirements for Duplicate were not met. This includes different contents,
+  ambiguous destination names, and occupants that cannot be safely read.
+- **Identical content at different proposed destinations** is reported with
+  matching source paths. Those files can still be **Ready** if their separate
+  destinations and classifications are otherwise eligible.
+
+Only Ready files are eligible for approval. Duplicate files are never
+automatically deleted, and Duplicate and Collision entries are excluded from
+movement.
+
+The comparison filters by byte size first. It hashes a source only when
+another candidate has the same size or its proposed destination has a
+same-sized regular file. SHA-256 reads the full contents in chunks of at most
+1 MiB, including for files larger than 1 MiB.
+
+Duplicate checking requires descriptor-relative filesystem operations and
+no-follow opens. Where safe verification is unavailable, affected entries are
+excluded from movement. The comparison rechecks file identities and destination
+paths, but it does not lock the filesystem or create an atomic snapshot.
+Concurrent writes, renames, or replacements can invalidate a result. If a
+previously observed destination conflict disappears and would otherwise make
+the entry Ready, run a fresh scan after the paths stabilize.
+
+### Synthetic duplicate verification
+
+Run from the repository root in Bash. The example creates its own temporary
+settings, source, and destination, and removes them on exit.
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  export COURSE_ORGANIZER_CONFIG="$scratch/config.json"
+  co() { uv run course-organizer "$@"; }
+  inbox="$scratch/inbox"
+  academic="$scratch/Academic"
+  lectures="$academic/fall2026/DSC190/Lectures"
+  mkdir -p "$inbox/a" "$inbox/b" "$scratch/review" \
+    "$lectures/Lecture03" "$lectures/Lecture04"
+  co init --quarter fall2026 --destination "$academic"
+  co course add DSC190
+
+  printf 'shared bytes\n' > "$inbox/a/DSC190 lecture 1.md"
+  cp "$inbox/a/DSC190 lecture 1.md" "$inbox/b/DSC190 lecture 1.md"
+  printf 'identical across destinations\n' > "$inbox/DSC190 lecture 2.md"
+  cp "$inbox/DSC190 lecture 2.md" "$inbox/DSC190 lecture 5.md"
+  printf 'matching occupant\n' > "$lectures/Lecture03/slides.md"
+  cp "$lectures/Lecture03/slides.md" "$inbox/DSC190 lecture 3.md"
+  printf 'existing content\n' > "$lectures/Lecture04/slides.md"
+  printf 'incoming content\n' > "$inbox/DSC190 lecture 4.md"
+
+  co scan "$inbox" --recursive --check-duplicates
+  co organize "$inbox" --recursive --check-duplicates --dry-run
+
+  cp "$lectures/Lecture03/slides.md" "$scratch/review/lecture 3.md"
+  co scan "$scratch/review" --interactive --check-duplicates  # Enter 1.
+)
+```
+
+The first scan and dry run show three Duplicate entries (both Lecture 1
+sources and Lecture 3), one Collision (Lecture 4), and two Ready entries
+(Lectures 2 and 5) with matching-content notes. In the final scan, choosing
+DSC190 during review lets the tool compare `lecture 3.md` to the existing
+Lecture 3 file and mark it Duplicate.
+
 ## Organize files
 
 ```bash

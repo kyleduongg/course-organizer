@@ -1,7 +1,6 @@
 """Build an immutable plan and execute only its approved entries."""
 
 import errno
-import hashlib
 import os
 import stat
 from collections import Counter
@@ -23,6 +22,7 @@ from course_organizer.filesystem import (
     directory_fd,
     open_regular_candidate,
 )
+from course_organizer.hashing import hash_descriptor
 from course_organizer.history import (
     HistoryError,
     Journal,
@@ -160,14 +160,6 @@ MOVEMENT_SUPPORTED = (
 
 def _identity_at(parent: int, name: str) -> FileIdentity:
     return FileIdentity.from_stat(os.stat(name, dir_fd=parent, follow_symlinks=False))
-
-
-def _hash_file(descriptor: int) -> str:
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    digest = hashlib.sha256()
-    while chunk := os.read(descriptor, 1024 * 1024):
-        digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _same_directory(path: Path, descriptor: int) -> None:
@@ -309,7 +301,7 @@ def _move_one(
                 os.fstat(source_fd)
             ) != identity or not stat.S_ISREG(identity.mode):
                 raise OSError("Source changed since classification.")
-            digest = _hash_file(source_fd)
+            digest = hash_descriptor(source_fd)
             os.fsync(source_fd)
             if _identity_at(source_parent, source.name) != identity:
                 raise OSError("Source changed during verification.")
@@ -373,7 +365,7 @@ def _move_one(
                     identity, changed_ns=linked.changed_ns, links=identity.links + 1
                 )
                 or linked != FileIdentity.from_stat(os.fstat(source_fd))
-                or _hash_file(source_fd) != digest
+                or hash_descriptor(source_fd) != digest
             ):
                 raise OSError(
                     "Could not verify the linked destination. Inspect both paths."
