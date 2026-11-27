@@ -1,5 +1,7 @@
-"""Synthetic PDFs only: genuine extraction plus controlled failure cases."""
+"""Synthetic document fixtures for extraction and PDF course inspection."""
 
+import logging
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,17 +10,37 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from typer.testing import CliRunner
 
+from course_organizer import content
 from course_organizer.classifier import classify
 from course_organizer.cli import app
 from course_organizer.config import Config
-from course_organizer.content import MAX_PDF_BYTES, detect_pdf_course
+from course_organizer.content import (
+    MAX_DOCUMENT_BYTES,
+    MAX_EXTRACTED_CHARACTERS,
+    MAX_METADATA_CHARACTERS,
+    MAX_PDF_BYTES,
+    MAX_SAMPLED_PAGES,
+    MAX_TEXT_READ_BYTES,
+    DocumentFormat,
+    DocumentMetadata,
+    ExtractionStatus,
+    detect_pdf_course,
+    extract_document,
+    normalize_document_text,
+)
 from course_organizer.file_classifier import DetectionSource, classify_file
 from course_organizer.naming import generate_destination
 
 COURSES = ["COGS109", "DSC140A", "PSY111"]
 
 
-def make_pdf(path: Path, texts: list[str], *, password: str | None = None) -> Path:
+def make_pdf(
+    path: Path,
+    texts: list[str],
+    *,
+    password: str | None = None,
+    metadata: dict[str, str] | None = None,
+) -> Path:
     writer = PdfWriter()
     for text in texts:
         page = writer.add_blank_page(width=612, height=792)
@@ -39,7 +61,9 @@ def make_pdf(path: Path, texts: list[str], *, password: str | None = None) -> Pa
         stream = DecodedStreamObject()
         stream.set_data(f"BT /F1 12 Tf 50 700 Td ({text}) Tj ET".encode("ascii"))
         page[NameObject("/Contents")] = writer._add_object(stream)
-    if password:
+    if metadata:
+        writer.add_metadata(metadata)
+    if password is not None:
         writer.encrypt(password)
     writer.write(path)
     return path
@@ -286,6 +310,10 @@ def test_image_only_pdf(tmp_path: Path) -> None:
     assert result.extraction_succeeded
     assert result.course_code is None
     assert "no extractable text" in result.explanation
+    extracted = extract_document(path)
+    assert extracted.status is ExtractionStatus.NO_TEXT
+    assert extracted.page_count == extracted.pages_inspected == 1
+    assert not extracted.incomplete
 
 
 def test_open_permission_error(tmp_path: Path) -> None:
@@ -322,3 +350,298 @@ def test_cli_missing_pdf(tmp_path: Path, command: str) -> None:
     assert result.exit_code == 0
     assert "failed" in result.output
     assert "Unresolved" in result.output
+
+
+@pytest.mark.parametrize(
+    "extension,file_format",
+    [
+        (".TXT", DocumentFormat.TEXT),
+        (".md", DocumentFormat.MARKDOWN),
+        (".markdown", DocumentFormat.MARKDOWN),
+    ],
+)
+def test_extract_text_preserves_structure(
+    tmp_path: Path, extension: str, file_format: DocumentFormat
+) -> None:
+    path = tmp_path / ("notes" + extension)
+    raw = "\ufeff# Chapter 2 — SYN123\r\n\r\nQ: 1. What is a cafe\u0301?  \rA: See x² ≥ 10.\r\n\t- Detail\r\n"
+    original = raw.encode("utf-8")
+    path.write_bytes(original)
+    before = path.stat()
+    result = extract_document(str(path))
+    assert result.status is ExtractionStatus.SUCCESS
+    assert result.file_format is file_format
+    assert (
+        result.text
+        == "# Chapter 2 — SYN123\n\nQ: 1. What is a café?  \nA: See x² ≥ 10.\n\t- Detail\n"
+    )
+    assert normalize_document_text(result.text) == result.text
+    assert extract_document(path) == result
+    assert result.metadata == DocumentMetadata()
+    assert result.page_count is None and result.pages_inspected == 0
+    assert not result.truncated and not result.incomplete
+    assert path.read_bytes() == original
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert path.stat().st_ctime_ns == before.st_ctime_ns
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_extract_pdf_metadata_and_text(tmp_path: Path) -> None:
+    path = make_pdf(
+        tmp_path / "handout.PDF",
+        ["Chapter 3: Synthetic Methods", "Q: How many? A: 42."],
+        metadata={
+            "/Title": "  Synthetic Cafe\u0301  ",
+            "/Author": "Example Author",
+            "/Subject": "Example subject",
+            "/Keywords": "methods, examples",
+        },
+    )
+    original = path.read_bytes()
+    result = extract_document(path)
+    assert result.status is ExtractionStatus.SUCCESS
+    assert result.file_format is DocumentFormat.PDF
+    assert result.text == "Chapter 3: Synthetic Methods\n\nQ: How many? A: 42."
+    assert result.metadata == DocumentMetadata(
+        "Synthetic Café", "Example Author", "Example subject", "methods, examples"
+    )
+    assert result.page_count == 2 and result.inspected_pages == (1, 2)
+    assert result.pages_inspected == 2
+    assert not result.incomplete and not result.truncated
+    assert extract_document(path) == result
+    assert "Synthetic" not in repr(result)
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_extract_long_pdf(tmp_path: Path) -> None:
+    path = make_pdf(tmp_path / "long.pdf", [f"Page marker {n}" for n in range(1, 51)])
+    result = extract_document(path)
+    assert result.status is ExtractionStatus.SUCCESS
+    assert result.page_count == 50 and result.pages_inspected == MAX_SAMPLED_PAGES
+    assert result.inspected_pages == (1, 2, 6, 11, 16, 21, 26, 30, 35, 40, 45, 50)
+    assert result.text.split("\n\n") == [
+        f"Page marker {n}" for n in result.inspected_pages
+    ]
+    assert result.incomplete and result.truncated
+    assert extract_document(path) == result
+
+
+def test_pdf_sampling_does_not_expand_classifier_inspection(tmp_path: Path) -> None:
+    path = make_pdf(tmp_path / "lecture12.pdf", ["Introduction"] * 3 + ["SYN123"])
+    assert "SYN123" in extract_document(path).text
+    assert detect_pdf_course(path, ["SYN123"]).matches == ()
+    assert classify_file(
+        path, ["SYN123"], inspect_content=True
+    ).classification == classify(path, ["SYN123"])
+
+
+def test_extract_pdf_character_limits(tmp_path: Path) -> None:
+    path = make_pdf(
+        tmp_path / "large.pdf",
+        ["First", "Last"],
+        metadata={"/Title": "T" * (MAX_METADATA_CHARACTERS + 1)},
+    )
+    with patch(
+        "pypdf._page.PageObject.extract_text",
+        side_effect=["a" * MAX_EXTRACTED_CHARACTERS, "Last"],
+    ):
+        result = extract_document(path)
+    assert result.truncated and result.incomplete
+    assert len(result.text) <= MAX_EXTRACTED_CHARACTERS
+    assert result.text.endswith("\n\nLast")
+    assert result.metadata.title == "T" * MAX_METADATA_CHARACTERS
+    assert result.inspected_pages == (1, 2)
+
+
+def test_extract_text_character_limit(tmp_path: Path) -> None:
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"x" * MAX_EXTRACTED_CHARACTERS)
+    assert not extract_document(path).truncated
+    with path.open("ab") as stream:
+        stream.write(b"y")
+    result = extract_document(path)
+    assert result.text == "x" * MAX_EXTRACTED_CHARACTERS
+    assert result.truncated and result.incomplete
+
+
+def test_extract_text_byte_limit_handles_split_utf8(tmp_path: Path) -> None:
+    path = tmp_path / "notes.md"
+    # Put the first byte of a multibyte character at the read boundary.
+    prefix = b"Heading\r\n" + b"\r" * (MAX_TEXT_READ_BYTES - 10)
+    path.write_bytes(prefix + "é".encode() + b"\xff")
+    with patch.object(content, "_extract_text", wraps=content._extract_text) as reader:
+        result = extract_document(path)
+    data = reader.call_args.args[0]
+    assert len(data) == MAX_TEXT_READ_BYTES
+    assert data.endswith(b"\xc3")
+    assert result.status is ExtractionStatus.SUCCESS
+    assert result.truncated and result.incomplete
+    path.write_bytes(prefix + b"\xc3")
+    assert extract_document(path).status is ExtractionStatus.INVALID_ENCODING
+
+
+@pytest.mark.parametrize("extension", [".txt", ".pdf"])
+def test_extract_rejects_oversized_files(tmp_path: Path, extension: str) -> None:
+    path = tmp_path / ("oversized" + extension)
+    with path.open("wb") as stream:
+        stream.truncate(MAX_DOCUMENT_BYTES + 1)
+    with patch.object(content, "open_regular_candidate") as open_candidate:
+        result = extract_document(path)
+    open_candidate.assert_not_called()
+    assert result.status is ExtractionStatus.TOO_LARGE
+    assert result.incomplete and not result.text
+
+
+@pytest.mark.parametrize(
+    "name,data,status",
+    [
+        ("unsupported.bin", b"text", ExtractionStatus.UNSUPPORTED),
+        ("invalid.md", b"valid prefix\n\xff", ExtractionStatus.INVALID_ENCODING),
+        ("empty.txt", b"", ExtractionStatus.NO_TEXT),
+        ("blank.md", b"\xef\xbb\xbf \r\n\t", ExtractionStatus.NO_TEXT),
+        ("broken.pdf", b"%PDF-1.7\ninvalid", ExtractionStatus.INVALID_PDF),
+    ],
+)
+def test_extract_unsuitable_documents(
+    tmp_path: Path, name: str, data: bytes, status: ExtractionStatus
+) -> None:
+    path = tmp_path / name
+    path.write_bytes(data)
+    result = extract_document(path)
+    assert result.status is status
+    assert result.explanation
+    assert not result.text
+    assert result.incomplete == (status is not ExtractionStatus.NO_TEXT)
+    assert (result.file_format is None) == (status is ExtractionStatus.UNSUPPORTED)
+
+
+def test_extract_zero_page_pdf(tmp_path: Path) -> None:
+    result = extract_document(make_pdf(tmp_path / "empty.pdf", []))
+    assert result.status is ExtractionStatus.NO_TEXT
+    assert result.page_count == result.pages_inspected == 0
+    assert not result.incomplete
+
+
+@pytest.mark.parametrize("password", ["secret", ""])
+def test_extract_encrypted_pdf(tmp_path: Path, password: str) -> None:
+    path = make_pdf(tmp_path / "encrypted.pdf", ["Private"], password=password)
+    result = extract_document(path)
+    assert result.status is ExtractionStatus.ENCRYPTED
+    assert result.incomplete and not result.text
+    assert result.page_count is None and result.pages_inspected == 0
+
+
+def test_extract_pdf_warning_is_sanitized(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = make_pdf(tmp_path / "warning.pdf", ["Example"])
+
+    def warn() -> str:
+        logging.getLogger("pypdf._reader").warning("private parser message")
+        return "Example"
+
+    with patch("pypdf._page.PageObject.extract_text", side_effect=warn):
+        result = extract_document(path)
+    assert result.status is ExtractionStatus.SUCCESS and result.text == "Example"
+    assert result.incomplete and not result.truncated
+    assert result.explanation == "PDF parser reported warnings."
+    assert "private parser message" not in caplog.text
+    logging.getLogger("pypdf._reader").warning("outside extraction")
+    assert "outside extraction" in caplog.text
+
+
+def test_extract_pdf_page_failure_discards_partial_text(tmp_path: Path) -> None:
+    path = make_pdf(tmp_path / "broken.pdf", ["First", "Second"])
+    with patch(
+        "pypdf._page.PageObject.extract_text",
+        side_effect=["First", ValueError("private parser message")],
+    ):
+        result = extract_document(path)
+    assert result.status is ExtractionStatus.INVALID_PDF
+    assert result.page_count == 2 and result.inspected_pages == (1,)
+    assert result.incomplete and not result.text
+    assert "private" not in (result.explanation or "")
+
+
+def test_extract_missing_or_inaccessible(tmp_path: Path) -> None:
+    path = tmp_path / "missing.txt"
+    assert extract_document(path).status is ExtractionStatus.UNAVAILABLE
+    path.write_text("Example", encoding="utf-8")
+    with patch.object(content, "open_regular_candidate", side_effect=PermissionError):
+        assert extract_document(path).status is ExtractionStatus.UNAVAILABLE
+
+
+def test_extract_rejects_unsafe_paths(tmp_path: Path) -> None:
+    path = tmp_path / "sample.txt"
+    path.write_text("Example", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    link.symlink_to(path)
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    folder = tmp_path / "folder.txt"
+    folder.mkdir()
+    fifo = tmp_path / "pipe.txt"
+    os.mkfifo(fifo)
+    for source in (
+        link,
+        alias / path.name,
+        folder,
+        fifo,
+        folder / ".." / path.name,
+        tmp_path / "invalid\0.txt",
+    ):
+        result = extract_document(source)
+        assert result.status is ExtractionStatus.UNSAFE_PATH
+        assert not result.text
+
+
+def test_extract_rejects_file_replaced_at_open(tmp_path: Path) -> None:
+    path = tmp_path / "notes.txt"
+    path.write_text("Original", encoding="utf-8")
+    open_candidate = content.open_regular_candidate
+
+    def replace_at_open(parent: int, name: str) -> int:
+        replacement = tmp_path / "replacement"
+        replacement.write_text("Replaced", encoding="utf-8")
+        replacement.replace(path)
+        return open_candidate(parent, name)
+
+    with (
+        patch.object(content, "open_regular_candidate", side_effect=replace_at_open),
+        patch.object(content, "_extract_text") as parser,
+    ):
+        result = extract_document(path)
+    assert result.status is ExtractionStatus.CHANGED
+    parser.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["edit", "replace", "unlink", "parent"])
+def test_extract_discards_results_when_source_changes(
+    tmp_path: Path, change: str
+) -> None:
+    parent = tmp_path / "source"
+    parent.mkdir()
+    path = parent / "notes.txt"
+    path.write_text("Original", encoding="utf-8")
+    extract_text = content._extract_text
+
+    def change_source(
+        data: bytes, initial: content.ExtractionResult
+    ) -> content.ExtractionResult:
+        if change == "edit":
+            path.write_text("Modified", encoding="utf-8")
+        elif change == "replace":
+            replacement = parent / "replacement"
+            replacement.write_bytes(data)
+            replacement.replace(path)
+        elif change == "unlink":
+            path.unlink()
+        else:
+            parent.rename(tmp_path / "moved")
+        return extract_text(data, initial)
+
+    with patch.object(content, "_extract_text", side_effect=change_source):
+        result = extract_document(path)
+    assert result.status is ExtractionStatus.CHANGED
+    assert result.incomplete and not result.text

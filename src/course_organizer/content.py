@@ -1,22 +1,317 @@
-"""Local, read-only PDF inspection. Extracted text never leaves this function."""
+"""Local, read-only document extraction and legacy PDF course inspection."""
 
+import codecs
+import errno
 import logging
 import os
 import re
 import stat
+import sys
+import unicodedata
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from io import BytesIO
 from pathlib import Path
+from threading import get_ident
 
 from pypdf import PdfReader
 
 from course_organizer.config import normalize_course
-from course_organizer.filesystem import open_directory_no_follow
+from course_organizer.filesystem import (
+    FileIdentity,
+    directory_fd,
+    identity_at,
+    open_directory_no_follow,
+    open_regular_candidate,
+)
 
 MAX_PDF_BYTES = (
     20 * 1024 * 1024
 )  # Conservative input limit; not a decoded-memory limit.
 MAX_PAGES = 3
+
+MAX_DOCUMENT_BYTES = MAX_PDF_BYTES
+MAX_TEXT_READ_BYTES = 1024 * 1024
+MAX_SAMPLED_PAGES = 12
+MAX_EXTRACTED_CHARACTERS = 200_000
+MAX_METADATA_CHARACTERS = 1024  # Per PDF metadata field.
+
+
+class DocumentFormat(StrEnum):
+    PDF = "pdf"
+    TEXT = "txt"
+    MARKDOWN = "md"
+
+
+class ExtractionStatus(StrEnum):
+    SUCCESS = "success"
+    NO_TEXT = "no_text"
+    UNSUPPORTED = "unsupported"
+    TOO_LARGE = "too_large"
+    UNSAFE_PATH = "unsafe_path"
+    UNAVAILABLE = "unavailable"
+    CHANGED = "changed"
+    INVALID_ENCODING = "invalid_encoding"
+    ENCRYPTED = "encrypted"
+    INVALID_PDF = "invalid_pdf"
+
+
+@dataclass(frozen=True)
+class DocumentMetadata:
+    title: str | None = None
+    author: str | None = None
+    subject: str | None = None
+    keywords: str | None = None
+
+
+@dataclass(frozen=True)
+class ExtractionResult:
+    """In-memory content. Page numbers are one-based and in document order.
+
+    Truncation indicates omitted input, pages, or output characters. Incomplete
+    also covers failed extraction and parser warnings. NO_TEXT can be complete
+    when all available pages or bytes were inspected.
+    """
+
+    status: ExtractionStatus
+    file_format: DocumentFormat | None
+    text: str = field(default="", repr=False)
+    metadata: DocumentMetadata = field(default_factory=DocumentMetadata, repr=False)
+    page_count: int | None = None
+    inspected_pages: tuple[int, ...] = ()
+    truncated: bool = False
+    incomplete: bool = False
+    explanation: str | None = None
+
+    @property
+    def pages_inspected(self) -> int:
+        return len(self.inspected_pages)
+
+
+def normalize_document_text(text: str) -> str:
+    """Normalize canonical Unicode and line endings while preserving layout."""
+    return unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _extract_text(data: bytes, result: ExtractionResult) -> ExtractionResult:
+    decoder = codecs.getincrementaldecoder("utf-8-sig")()
+    try:
+        text = decoder.decode(data, final=not result.truncated)
+    except UnicodeDecodeError:
+        return replace(
+            result,
+            status=ExtractionStatus.INVALID_ENCODING,
+            incomplete=True,
+            explanation="Text is not valid UTF-8 in the inspected bytes.",
+        )
+    text = normalize_document_text(text)
+    truncated = result.truncated or len(text) > MAX_EXTRACTED_CHARACTERS
+    return _with_text(result, text[:MAX_EXTRACTED_CHARACTERS], truncated)
+
+
+def _with_text(
+    result: ExtractionResult, text: str, truncated: bool
+) -> ExtractionResult:
+    has_text = bool(text.strip())
+    return replace(
+        result,
+        status=ExtractionStatus.SUCCESS if has_text else ExtractionStatus.NO_TEXT,
+        text=text if has_text else "",
+        truncated=truncated,
+        incomplete=truncated or result.incomplete,
+        explanation=result.explanation
+        or (None if has_text else "No extractable text found."),
+    )
+
+
+def _sample_pdf_pages(count: int) -> tuple[int, ...]:
+    if count <= MAX_SAMPLED_PAGES:
+        return tuple(range(count))
+    # Keep the first two pages, then distribute the remaining slots through
+    # the end of the document using integer arithmetic.
+    return (0,) + tuple(
+        1 + slot * (count - 2) // (MAX_SAMPLED_PAGES - 2)
+        for slot in range(MAX_SAMPLED_PAGES - 1)
+    )
+
+
+def _extract_pdf(data: bytes, result: ExtractionResult) -> ExtractionResult:
+    warned = False
+    thread = get_ident()
+
+    def suppress(record: logging.LogRecord) -> bool:
+        nonlocal warned
+        if get_ident() != thread:
+            return True
+        warned |= record.levelno >= logging.WARNING
+        return False
+
+    # pypdf passes module names as logger sources. Register filters before
+    # parsing, including on imported modules whose loggers are created lazily.
+    logger_names = set(sys.modules.copy()) | set(
+        logging.Logger.manager.loggerDict.copy()
+    )
+    loggers = [
+        logging.getLogger(name)
+        for name in logger_names
+        if name == "pypdf" or name.startswith("pypdf.")
+    ]
+    for logger in loggers:
+        logger.addFilter(suppress)
+    inspected: list[int] = []
+    try:
+        reader = PdfReader(BytesIO(data), strict=True)
+        if reader.is_encrypted:
+            return replace(
+                result,
+                status=ExtractionStatus.ENCRYPTED,
+                incomplete=True,
+                explanation="Encrypted PDFs are not inspected.",
+            )
+        count = len(reader.pages)
+        result = replace(result, page_count=count)
+        info = reader.metadata
+        fields = DocumentMetadata()
+        metadata = {}
+        truncated = count > MAX_SAMPLED_PAGES
+        if info is not None:
+            for name in ("title", "author", "subject", "keywords"):
+                value = getattr(info, name)
+                if isinstance(value, str):
+                    value = normalize_document_text(value).strip()
+                    truncated |= len(value) > MAX_METADATA_CHARACTERS
+                    metadata[name] = value[:MAX_METADATA_CHARACTERS] or None
+            fields = DocumentMetadata(**metadata)
+        result = replace(result, metadata=fields)
+
+        indices = _sample_pdf_pages(count)
+        separator = "\n\n"
+        # Reserve space for every sampled page so a large introductory page
+        # cannot consume the budget for the rest of the document.
+        budget = MAX_EXTRACTED_CHARACTERS - len(separator) * max(0, len(indices) - 1)
+        budget //= max(1, len(indices))
+        pages: list[str] = []
+        for index in indices:
+            text = normalize_document_text(reader.pages[index].extract_text() or "")
+            inspected.append(index + 1)
+            truncated |= len(text) > budget
+            pages.append(text[:budget].strip("\n"))
+        result = replace(
+            result,
+            inspected_pages=tuple(inspected),
+            incomplete=warned,
+            explanation="PDF parser reported warnings." if warned else None,
+        )
+        return _with_text(result, separator.join(pages), truncated)
+    except Exception:  # noqa: BLE001 - malformed PDFs can raise arbitrary parser errors
+        return replace(
+            result,
+            status=ExtractionStatus.INVALID_PDF,
+            inspected_pages=tuple(inspected),
+            incomplete=True,
+            explanation="PDF could not be parsed or its text could not be extracted.",
+        )
+    finally:
+        for logger in loggers:
+            logger.removeFilter(suppress)
+
+
+def extract_document(path: str | Path) -> ExtractionResult:
+    """Extract PDF, UTF-8 TXT, or UTF-8 Markdown by case-insensitive extension.
+
+    Reject files above 20 MiB. Read at most 1 MiB from text files and inspect
+    at most 12 PDF pages. Return up to 200,000 text characters plus four PDF
+    metadata fields of at most 1,024 characters each. PDF parsing runs in
+    process: these limits do not bound pypdf's decoded memory, page tree
+    traversal, or CPU time. Reads may update filesystem access times.
+    """
+    path = Path(path)
+    extensions = {
+        ".pdf": DocumentFormat.PDF,
+        ".txt": DocumentFormat.TEXT,
+        ".md": DocumentFormat.MARKDOWN,
+        ".markdown": DocumentFormat.MARKDOWN,
+    }
+    file_format = extensions.get(path.suffix.lower())
+
+    def failure(status: ExtractionStatus, reason: str) -> ExtractionResult:
+        return ExtractionResult(
+            status, file_format, incomplete=True, explanation=reason
+        )
+
+    if file_format is None:
+        return failure(
+            ExtractionStatus.UNSUPPORTED, "Document extension is unsupported."
+        )
+    if (
+        ".." in path.parts
+        or "\0" in str(path)
+        or not all(
+            hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")
+        )
+        or not {os.open, os.stat} <= os.supports_dir_fd
+        or os.stat not in os.supports_follow_symlinks
+    ):
+        return failure(
+            ExtractionStatus.UNSAFE_PATH, "Safe opening is unavailable for this path."
+        )
+
+    try:
+        path = path.absolute()
+        with directory_fd(path.parent) as parent:
+            before = identity_at(parent, path.name)
+            if not stat.S_ISREG(before.mode):
+                return failure(
+                    ExtractionStatus.UNSAFE_PATH, "Source must be a regular file."
+                )
+            if before.size > MAX_DOCUMENT_BYTES:
+                return failure(
+                    ExtractionStatus.TOO_LARGE, "Source exceeds the 20 MiB file limit."
+                )
+            with os.fdopen(
+                open_regular_candidate(parent, path.name), "rb", buffering=0
+            ) as stream:
+                changed = failure(
+                    ExtractionStatus.CHANGED, "Source changed during extraction."
+                )
+                if FileIdentity.from_stat(os.fstat(stream.fileno())) != before:
+                    return changed
+                is_pdf = file_format is DocumentFormat.PDF
+                read_size = (
+                    before.size if is_pdf else min(before.size, MAX_TEXT_READ_BYTES)
+                )
+                data = stream.read(read_size) or b""
+                if len(data) != read_size:
+                    return changed
+                initial = ExtractionResult(
+                    ExtractionStatus.SUCCESS,
+                    file_format,
+                    truncated=len(data) < before.size,
+                )
+                result = (
+                    _extract_pdf(data, initial)
+                    if is_pdf
+                    else _extract_text(data, initial)
+                )
+                if FileIdentity.from_stat(os.fstat(stream.fileno())) != before:
+                    return changed
+                try:
+                    with directory_fd(path.parent) as current_parent:
+                        if identity_at(current_parent, path.name) != before:
+                            return changed
+                except OSError:
+                    return changed
+                return result
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            return failure(
+                ExtractionStatus.UNSAFE_PATH,
+                "Source path contains an unsafe component.",
+            )
+        return failure(
+            ExtractionStatus.UNAVAILABLE, "Source is missing or inaccessible."
+        )
 
 
 @dataclass(frozen=True)
