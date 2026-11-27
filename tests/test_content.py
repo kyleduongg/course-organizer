@@ -627,7 +627,7 @@ def test_extract_discards_results_when_source_changes(
     extract_text = content._extract_text
 
     def change_source(
-        data: bytes, initial: content.ExtractionResult
+        data: bytes, initial: content.ExtractionResult, max_characters: int
     ) -> content.ExtractionResult:
         if change == "edit":
             path.write_text("Modified", encoding="utf-8")
@@ -639,7 +639,7 @@ def test_extract_discards_results_when_source_changes(
             path.unlink()
         else:
             parent.rename(tmp_path / "moved")
-        return extract_text(data, initial)
+        return extract_text(data, initial, max_characters)
 
     with patch.object(content, "_extract_text", side_effect=change_source):
         result = extract_document(path)

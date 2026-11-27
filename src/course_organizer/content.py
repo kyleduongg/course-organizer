@@ -94,7 +94,9 @@ def normalize_document_text(text: str) -> str:
     return unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
 
 
-def _extract_text(data: bytes, result: ExtractionResult) -> ExtractionResult:
+def _extract_text(
+    data: bytes, result: ExtractionResult, max_characters: int
+) -> ExtractionResult:
     decoder = codecs.getincrementaldecoder("utf-8-sig")()
     try:
         text = decoder.decode(data, final=not result.truncated)
@@ -106,8 +108,8 @@ def _extract_text(data: bytes, result: ExtractionResult) -> ExtractionResult:
             explanation="Text is not valid UTF-8 in the inspected bytes.",
         )
     text = normalize_document_text(text)
-    truncated = result.truncated or len(text) > MAX_EXTRACTED_CHARACTERS
-    return _with_text(result, text[:MAX_EXTRACTED_CHARACTERS], truncated)
+    truncated = result.truncated or len(text) > max_characters
+    return _with_text(result, text[:max_characters], truncated)
 
 
 def _with_text(
@@ -136,7 +138,9 @@ def _sample_pdf_pages(count: int) -> tuple[int, ...]:
     )
 
 
-def _extract_pdf(data: bytes, result: ExtractionResult) -> ExtractionResult:
+def _extract_pdf(
+    data: bytes, result: ExtractionResult, max_characters: int
+) -> ExtractionResult:
     warned = False
     thread = get_ident()
 
@@ -189,7 +193,7 @@ def _extract_pdf(data: bytes, result: ExtractionResult) -> ExtractionResult:
         separator = "\n\n"
         # Reserve space for every sampled page so a large introductory page
         # cannot consume the budget for the rest of the document.
-        budget = MAX_EXTRACTED_CHARACTERS - len(separator) * max(0, len(indices) - 1)
+        budget = max_characters - len(separator) * max(0, len(indices) - 1)
         budget //= max(1, len(indices))
         pages: list[str] = []
         for index in indices:
@@ -217,23 +221,39 @@ def _extract_pdf(data: bytes, result: ExtractionResult) -> ExtractionResult:
             logger.removeFilter(suppress)
 
 
-def extract_document(path: str | Path) -> ExtractionResult:
+_DOCUMENT_EXTENSIONS = {
+    ".pdf": DocumentFormat.PDF,
+    ".txt": DocumentFormat.TEXT,
+    ".md": DocumentFormat.MARKDOWN,
+    ".markdown": DocumentFormat.MARKDOWN,
+}
+
+
+def document_format(path: Path) -> DocumentFormat | None:
+    """Return the supported format for a filename extension."""
+    return _DOCUMENT_EXTENSIONS.get(path.suffix.lower())
+
+
+def extract_document(
+    path: str | Path,
+    *,
+    expected_identity: FileIdentity | None = None,
+    max_characters: int = MAX_EXTRACTED_CHARACTERS,
+) -> ExtractionResult:
     """Extract PDF, UTF-8 TXT, or UTF-8 Markdown by case-insensitive extension.
 
+    When supplied, require the file to match the caller's identity snapshot.
     Reject files above 20 MiB. Read at most 1 MiB from text files and inspect
-    at most 12 PDF pages. Return up to 200,000 text characters plus four PDF
+    at most 12 PDF pages. The character cap may be lowered to 24 or more.
+    Return up to 200,000 text characters plus four PDF
     metadata fields of at most 1,024 characters each. PDF parsing runs in
     process: these limits do not bound pypdf's decoded memory, page tree
     traversal, or CPU time. Reads may update filesystem access times.
     """
+    if not 2 * MAX_SAMPLED_PAGES <= max_characters <= MAX_EXTRACTED_CHARACTERS:
+        raise ValueError("Character limit is outside the supported extraction range.")
     path = Path(path)
-    extensions = {
-        ".pdf": DocumentFormat.PDF,
-        ".txt": DocumentFormat.TEXT,
-        ".md": DocumentFormat.MARKDOWN,
-        ".markdown": DocumentFormat.MARKDOWN,
-    }
-    file_format = extensions.get(path.suffix.lower())
+    file_format = document_format(path)
 
     def failure(status: ExtractionStatus, reason: str) -> ExtractionResult:
         return ExtractionResult(
@@ -265,6 +285,11 @@ def extract_document(path: str | Path) -> ExtractionResult:
                 return failure(
                     ExtractionStatus.UNSAFE_PATH, "Source must be a regular file."
                 )
+            changed = failure(
+                ExtractionStatus.CHANGED, "Source changed during extraction."
+            )
+            if expected_identity is not None and before != expected_identity:
+                return changed
             if before.size > MAX_DOCUMENT_BYTES:
                 return failure(
                     ExtractionStatus.TOO_LARGE, "Source exceeds the 20 MiB file limit."
@@ -272,9 +297,6 @@ def extract_document(path: str | Path) -> ExtractionResult:
             with os.fdopen(
                 open_regular_candidate(parent, path.name), "rb", buffering=0
             ) as stream:
-                changed = failure(
-                    ExtractionStatus.CHANGED, "Source changed during extraction."
-                )
                 if FileIdentity.from_stat(os.fstat(stream.fileno())) != before:
                     return changed
                 is_pdf = file_format is DocumentFormat.PDF
@@ -290,9 +312,9 @@ def extract_document(path: str | Path) -> ExtractionResult:
                     truncated=len(data) < before.size,
                 )
                 result = (
-                    _extract_pdf(data, initial)
+                    _extract_pdf(data, initial, max_characters)
                     if is_pdf
-                    else _extract_text(data, initial)
+                    else _extract_text(data, initial, max_characters)
                 )
                 if FileIdentity.from_stat(os.fstat(stream.fileno())) != before:
                     return changed
