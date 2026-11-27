@@ -1,9 +1,8 @@
 # Course Organizer
 
 A Python 3.11 CLI for configuring academic quarters and courses and classifying
-academic filenames, with directory-wide organization previews and optional local PDF
-text detection. Academic files are
-never changed; file movement is not implemented.
+academic files, with directory-wide previews, optional local PDF text detection,
+and file organization after explicit approval.
 
 ## Usage
 
@@ -39,8 +38,8 @@ quarter name. `quarter list` shows quarters in calendar order with course counts
 and marks the active one. `quarter set` now switches between existing quarters
 and restores their registrations. To start a quarter, use `quarter new`.
 Courses may be registered in multiple quarters. Course commands, `config show`,
-`classify`, `preview`, and `scan` all use the active quarter, including during PDF
-inspection. Preview paths start with the active quarter below the destination.
+`classify`, `preview`, `scan`, and `organize` all use the active quarter,
+including during PDF inspection. Preview paths start with the active quarter below the destination.
 
 Existing single-quarter settings are loaded as one registered quarter with
 the same destination and courses. Read-only commands leave the original file
@@ -123,8 +122,8 @@ and solutions). Other categories can be complete without numbers. Unsupported
 extensions remain inspectable but make the classification incomplete. No contents
 are validated. Missing or conflicting
 numbers require review. Unusual abbreviations and naming conventions may remain
-Unknown. Completeness is only eligibility for future organization; this command
-performs no organization.
+Unknown. A complete classification is eligible for destination preview and
+review before movement.
 
 ## Development
 
@@ -235,9 +234,7 @@ existing entries below the configured destination root. A file, directory, or
 symbolic link at the proposed filename is a collision. A non-directory or
 symbolic-link parent makes the proposal unsafe. All files in a proposed collision
 are flagged. A Ready row is a point-in-time preview for later approval. Scanning
-creates no directories and changes no files or configuration. File movement,
-collision resolution, content hashing, duplicate detection, revisions, and undo
-are deferred.
+creates no directories and leaves file contents and configuration intact.
 
 ### Interactive manual classification
 
@@ -440,3 +437,156 @@ Preview proposes `fall2026/COGS109/Lectures/Lecture22/slides.pdf` without creati
 For installation directly from GitHub, use
 `uv tool install git+https://github.com/<owner>/course-organizer.git` with the
 repository's actual owner; pypdf is a declared runtime dependency in the package.
+
+## Organize files
+
+```bash
+uv run course-organizer organize /path/to/source
+uv run course-organizer organize /path/to/source --recursive
+uv run course-organizer organize /path/to/source --inspect-content
+uv run course-organizer organize /path/to/source --interactive
+uv run course-organizer organize /path/to/source --recursive --inspect-content --interactive
+uv run course-organizer organize /path/to/source --dry-run
+```
+
+The command shows the active quarter, source directory, destination root, full
+source-to-destination mappings, and reasons for exclusion. With `--interactive`,
+it asks about incomplete classifications before showing the plan and uses those
+decisions for movement. Use `s` to leave an individual file untouched. Use
+`q`, end-of-input, or Ctrl+C to cancel the entire plan during review.
+
+At the final prompt, enter `y` in a terminal to approve the displayed Ready files.
+Press Enter to decline by default. A dry run can also use the scan and review
+flags and performs no academic or history writes. A plan with zero Ready files
+ends without an approval prompt. Approval requires terminal input. The final
+counts cover moved, unchanged, failed, and uncertain entries.
+
+### Movement and failure handling
+
+- The scan captures the source device and inode, size, modification and change
+  timestamps, mode, ownership, and link count. PDF inspection uses the same
+  opened file as the identity check. The approved plan freezes the scan and
+  configuration. Movement checks the source identity, eligibility,
+  classification, active configuration, and exact destination again. Files
+  added after the scan stay in the source.
+- After approval, the command opens source and destination paths relative to
+  directory descriptors without following symbolic links. It checks for
+  case-insensitive conflicts below the destination root and creates the exact
+  approved destination parents as needed. It creates the destination name with
+  an atomic hard link that fails if any object occupies that exact name.
+- Before removing the source name, the command verifies the new link against
+  the source identity and SHA-256 digest and synchronizes the destination
+  directory. The destination uses the original inode, preserving bytes, mode,
+  ownership, modification time, and inode metadata such as extended attributes.
+  Reading may update access time, and changing the link count changes inode
+  change time. Empty source directories are retained.
+- Movement requires descriptor-relative operations, no-follow opens, hard
+  links, file and directory synchronization, and advisory journal locking.
+  The implementation was verified on Linux. Unsupported platforms and
+  filesystems refuse movement when a required operation is unavailable.
+  For a cross-filesystem destination, choose a destination on the source
+  filesystem. Cross-filesystem operations leave the source in place.
+- The directory descriptors and exclusive link protect against accidental
+  overwrite. Other processes with write access can still edit an open file,
+  rename a containing directory, or change a name between verification and a
+  filesystem call. Case-insensitive checks are separate from the atomic
+  exact-name link on case-sensitive filesystems. Run organization while other
+  tools are idle in the source, destination, and settings directories.
+- A failed attempt may leave newly created destination directories. If the
+  command cannot confirm what happened after linking, it stops the batch and
+  preserves the available names. Check the source and destination paths and
+  history before retrying. Ctrl+C during execution stops subsequent attempts.
+  Earlier confirmed moves stay in place.
+
+### Operation history
+
+The default journal is `~/.course-organizer/.config.json.operations.jsonl`.
+When `COURSE_ORGANIZER_CONFIG` points to another file, the journal is a hidden
+sibling named `.<config-filename>.operations.jsonl`. Scans exclude it. The
+settings directory must be owned by the current user with group and public
+write access disabled. The journal must be a user-owned, private regular file
+with one hard link. A malformed, unsafe, inaccessible, or locked journal stops
+movement before any academic file is changed.
+
+The journal appends a synchronized `intended` event before creating destination
+directories or linking a file, followed by a synchronized `moved`, `failed`, or
+`uncertain` outcome. Events use UTC timestamps and share a batch and operation ID.
+The intent records both absolute file paths, the source and destination roots,
+quarter, original and approved classifications, detection source, manual fields,
+and the source identity and SHA-256 digest. Failed prechecks may have no digest
+because the tool could not safely read the source.
+
+An `intended` event without a matching outcome represents an interrupted or
+unconfirmed operation. If an outcome write fails after the filesystem change,
+the command reports the operation as uncertain and stops the batch. Inspect the
+two paths and match their contents against the recorded digest before any manual
+recovery. A torn journal record prevents new movement until the journal is
+repaired. Keep the journal and both available file names when investigating an
+uncertain outcome.
+
+### Manual organization verification
+
+Run the following block from the repository root in an interactive Bash
+terminal. Press **Enter** at the first prompt. Enter **y** at the second prompt.
+For manual review, enter **1** to select DSC190 and then **y** to move the file.
+The final collision check finishes without a prompt. The block verifies
+contents and history and removes its temporary directory on exit.
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  export COURSE_ORGANIZER_CONFIG="$scratch/settings/config.json"
+  co() { uv run course-organizer "$@"; }
+  mkdir "$scratch/inbox"
+  inbox="$scratch/inbox"
+  journal="$scratch/settings/.config.json.operations.jsonl"
+  lectures="$scratch/Academic/fall2026/DSC190/Lectures"
+  auto="$inbox/DSC190 lecture 1.md"
+  manual="$inbox/lecture 2.md"
+
+  co init --quarter fall2026 --destination "$scratch/Academic"
+  co course add DSC190
+  printf 'Synthetic automatic lecture\n' > "$auto"
+  cp "$auto" "$scratch/expected-auto"
+
+  co organize "$inbox" --dry-run
+  co organize "$inbox"  # Press Enter to cancel.
+  cmp "$auto" "$scratch/expected-auto"
+  test ! -e "$scratch/Academic"
+  test ! -e "$journal"
+
+  co organize "$inbox"  # Enter y to approve.
+  cmp "$lectures/Lecture01/slides.md" "$scratch/expected-auto"
+  test ! -e "$auto"
+
+  printf 'Synthetic manually classified lecture\n' > "$manual"
+  cp "$manual" "$scratch/expected-manual"
+  co organize "$inbox" --interactive  # Enter 1, then y.
+  cmp "$lectures/Lecture02/slides.md" "$scratch/expected-manual"
+  test ! -e "$manual"
+
+  printf 'Distinct colliding lecture\n' > "$auto"
+  cp "$auto" "$scratch/expected-collision"
+  co organize "$inbox"
+  cmp "$auto" "$scratch/expected-collision"
+  cmp "$lectures/Lecture01/slides.md" "$scratch/expected-auto"
+
+  uv run python - "$journal" <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+assert [event["status"] for event in events] == ["intended", "moved"] * 2
+for intent, outcome in zip(events[::2], events[1::2]):
+    assert intent["operation_id"] == outcome["operation_id"]
+    destination = Path(intent["destination"])
+    assert hashlib.sha256(destination.read_bytes()).hexdigest() == intent["sha256"]
+    print(outcome["status"], destination, intent["manual_fields"])
+assert events[2]["manual_fields"] == ["course"]
+PYTHON
+)
+```

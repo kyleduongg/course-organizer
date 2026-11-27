@@ -45,7 +45,9 @@ def _open_pdf(path: Path) -> int:
         os.close(directory)
 
 
-def detect_pdf_course(path: Path, courses: Iterable[str]) -> ContentResult:
+def detect_pdf_course(
+    path: Path, courses: Iterable[str], *, source_fd: int | None = None
+) -> ContentResult:
     """Inspect at most three pages of a regular PDF of at most 20 MiB.
 
     Encrypted documents are rejected even if an empty password would work.
@@ -82,7 +84,9 @@ def detect_pdf_course(path: Path, courses: Iterable[str]) -> ContentResult:
     for logger in loggers:
         logger.addFilter(suppress)
     try:
-        with os.fdopen(_open_pdf(path), "rb") as stream:
+        with os.fdopen(
+            _open_pdf(path) if source_fd is None else os.dup(source_fd), "rb"
+        ) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return failure(

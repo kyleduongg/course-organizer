@@ -14,7 +14,12 @@ from course_organizer.file_classifier import (
     FileClassificationResult,
     classify_file,
 )
-from course_organizer.filesystem import open_directory_no_follow
+from course_organizer.filesystem import (
+    FileIdentity,
+    directory_fd,
+    open_directory_no_follow,
+    open_regular_candidate,
+)
 from course_organizer.naming import generate_destination
 
 
@@ -43,6 +48,7 @@ class ScanEntry:
     absolute_destination: Path | None = None
     automatic_evidence: FileClassificationResult | None = None
     manual_fields: tuple[str, ...] = ()
+    source_identity: FileIdentity | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +62,7 @@ class ScanResult:
     source_directory: Path
     entries: tuple[ScanEntry, ...]
     summary: ScanSummary
+    root_identity: tuple[int, int] | None = None
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -135,16 +142,36 @@ def _destination_issue(root: Path, relative: Path) -> tuple[ScanStatus, str] | N
     return None
 
 
-def _scan_file(path: Path, config: Config, inspect_content: bool) -> ScanEntry:
+def _scan_file(
+    path: Path, config: Config, inspect_content: bool, info: os.stat_result
+) -> ScanEntry:
     if not os.access(path, os.R_OK):
         return ScanEntry(
             path, path.name, ScanStatus.ERROR, "Source file is not readable."
         )
-    detected = classify_file(
-        path,
-        config.courses,
-        inspect_content=inspect_content and path.suffix.lower() == ".pdf",
-    )
+    identity = FileIdentity.from_stat(info)
+    inspect_pdf = inspect_content and path.suffix.lower() == ".pdf"
+    try:
+        if inspect_pdf and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd:
+            with directory_fd(path.parent) as parent:
+                descriptor = open_regular_candidate(parent, path.name)
+                try:
+                    if FileIdentity.from_stat(os.fstat(descriptor)) != identity:
+                        raise OSError("Source changed before classification.")
+                    detected = classify_file(
+                        path, config.courses, inspect_content=True, source_fd=descriptor
+                    )
+                    if FileIdentity.from_stat(os.fstat(descriptor)) != identity:
+                        raise OSError("Source changed during classification.")
+                finally:
+                    os.close(descriptor)
+        else:
+            detected = classify_file(path, config.courses, inspect_content=inspect_pdf)
+        if FileIdentity.from_stat(path.lstat()) != identity:
+            raise OSError("Source changed during classification.")
+    except OSError as exc:
+        return ScanEntry(path, path.name, ScanStatus.ERROR, str(exc))
+
     classification = detected.classification
     entry = ScanEntry(
         path,
@@ -153,6 +180,7 @@ def _scan_file(path: Path, config: Config, inspect_content: bool) -> ScanEntry:
         detected.explanation,
         classification,
         detected.detection_source,
+        source_identity=identity,
     )
     if classification.extension not in ACADEMIC_EXTENSIONS:
         return replace(
@@ -230,6 +258,7 @@ def scan_directory(
     """Build a read-only snapshot for the active quarter."""
     try:
         root = _source_directory(source)
+        root_info = root.lstat()
         settings = config_path().absolute()
         settings = Path(os.path.abspath(settings))
         settings_paths = {settings}
@@ -325,7 +354,7 @@ def scan_directory(
                     directories.append(path)
             elif stat.S_ISREG(info.st_mode):
                 files_examined += 1
-                entries.append(_scan_file(path, config, inspect_content))
+                entries.append(_scan_file(path, config, inspect_content, info))
             else:
                 entries.append(
                     ScanEntry(
@@ -337,7 +366,10 @@ def scan_directory(
                 )
 
     entries.sort(key=lambda entry: entry.source_path.relative_to(root).as_posix())
-    return finalize_scan(root, entries, files_examined)
+    return replace(
+        finalize_scan(root, entries, files_examined),
+        root_identity=(root_info.st_dev, root_info.st_ino),
+    )
 
 
 def finalize_scan(

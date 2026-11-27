@@ -15,6 +15,7 @@ from course_organizer.classifier import (
 )
 from course_organizer.config import Config
 from course_organizer.file_classifier import DetectionSource
+from course_organizer.filesystem import FileIdentity
 from course_organizer.scanner import (
     ScanEntry,
     ScanResult,
@@ -78,6 +79,15 @@ def apply_manual_decision(
     issue = review_source_issue(entry.source_path, source_directory, config)
     if issue:
         return replace(entry, status=ScanStatus.ERROR, explanation=issue)
+    if entry.source_identity is not None:
+        try:
+            if (
+                FileIdentity.from_stat(entry.source_path.lstat())
+                != entry.source_identity
+            ):
+                raise OSError("Source changed since classification.")
+        except OSError as exc:
+            return replace(entry, status=ScanStatus.ERROR, explanation=str(exc))
     updated = replace(
         original,
         course_code=course,
@@ -104,7 +114,7 @@ class _SkipFile(Exception):
     pass
 
 
-class _StopReview(Exception):
+class ReviewStopped(Exception):
     pass
 
 
@@ -129,6 +139,7 @@ def review_scan(
     *,
     read: Callable[[str], str],
     write: Callable[[str], None],
+    cancel_on_stop: bool = False,
 ) -> ScanResult:
     """Review pending entries and return the updated in-memory scan."""
     entries = list(result.entries)
@@ -138,7 +149,7 @@ def review_scan(
         if answer in {"s", "skip"}:
             raise _SkipFile
         if answer in {"q", "quit"}:
-            raise _StopReview
+            raise ReviewStopped
         return answer
 
     def choose(label: str, choices: tuple[Choice, ...]) -> Choice:
@@ -217,10 +228,13 @@ def review_scan(
             )
         except _SkipFile:
             write("File skipped. Its classification still needs review.")
-        except (_StopReview, EOFError, KeyboardInterrupt, OSError):
+        except (ReviewStopped, EOFError, KeyboardInterrupt, OSError):
             write("Interactive review stopped.")
+            if cancel_on_stop:
+                raise ReviewStopped from None
             break
 
-    return finalize_scan(
+    updated = finalize_scan(
         result.source_directory, entries, result.summary.files_examined
     )
+    return replace(updated, root_identity=result.root_identity)

@@ -1,6 +1,9 @@
-"""Descriptor-relative path opening for read-only operations."""
+"""Descriptor-relative filesystem helpers."""
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -20,3 +23,43 @@ def open_directory_no_follow(path: Path) -> int:
     except BaseException:
         os.close(directory)
         raise
+
+
+@dataclass(frozen=True)
+class FileIdentity:
+    device: int
+    inode: int
+    mode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+    links: int
+    uid: int
+    gid: int
+
+    @classmethod
+    def from_stat(cls, info: os.stat_result) -> "FileIdentity":
+        return cls(
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            info.st_nlink,
+            info.st_uid,
+            info.st_gid,
+        )
+
+
+@contextmanager
+def directory_fd(path: Path) -> Iterator[int]:
+    descriptor = open_directory_no_follow(path)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def open_regular_candidate(parent: int, name: str) -> int:
+    return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)

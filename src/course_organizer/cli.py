@@ -1,7 +1,10 @@
 """Command-line interface for course-organizer."""
 
+import signal
+import sys
 from importlib.metadata import version
 from pathlib import Path
+from threading import current_thread, main_thread
 from typing import Annotated
 
 import typer
@@ -369,3 +372,120 @@ def scan(
         )
     )
     typer.echo("No files have been modified.")
+
+
+def _approval_terminal() -> bool:
+    return sys.stdin.isatty()
+
+
+@app.command()
+def organize(
+    directory: Annotated[Path, typer.Argument(help="Source directory to organize.")],
+    recursive: Annotated[
+        bool, typer.Option("--recursive", help="Include nested directories.")
+    ] = False,
+    inspect_content: Annotated[
+        bool,
+        typer.Option("--inspect-content", help="Inspect up to three local PDF pages."),
+    ] = False,
+    interactive: Annotated[
+        bool, typer.Option("--interactive", help="Review incomplete classifications.")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Show the plan without confirmation or writes."),
+    ] = False,
+) -> None:
+    """Preview a plan and move eligible files only after terminal approval."""
+    from course_organizer.manual import ReviewStopped, review_scan
+    from course_organizer.organizer import OperationStatus, build_plan, execute_plan
+    from course_organizer.scanner import ScanError, ScanStatus, scan_directory
+
+    config = require_config()
+    try:
+        result = scan_directory(
+            directory, config, recursive=recursive, inspect_content=inspect_content
+        )
+        if interactive:
+            result = review_scan(
+                result, config, read=input, write=typer.echo, cancel_on_stop=True
+            )
+        plan = build_plan(result, config)
+        typer.echo(f"Organization plan · {plan.settings.quarter}")
+        typer.echo(f"Source directory: {str(plan.source_directory)!r}")
+        typer.echo(f"Destination root: {str(plan.settings.destination)!r}")
+        ready = 0
+        for entry in plan.entries:
+            target = (
+                f" -> {str(entry.absolute_destination)!r}"
+                if entry.absolute_destination is not None
+                else ""
+            )
+            if entry.status is ScanStatus.READY:
+                ready += 1
+                label = entry.status.value
+            else:
+                label = f"Excluded ({entry.status.value})"
+            typer.echo(
+                f"{label}: {str(entry.source_path)!r}{target} · {entry.explanation}"
+            )
+        if not ready:
+            typer.echo("Nothing can be moved. No Ready files.")
+            return
+        if dry_run:
+            typer.echo(
+                f"Dry run. {ready} Ready, {len(plan.entries) - ready} excluded. No files modified."
+            )
+            return
+        if not _approval_terminal():
+            typer.echo(
+                "Organization cancelled. Approval requires a terminal.", err=True
+            )
+            raise typer.Exit(1)
+        if not typer.confirm(f"Move these {ready} Ready files?", default=False):
+            typer.echo("Organization cancelled. No files modified.")
+            return
+    except (ReviewStopped, EOFError, KeyboardInterrupt, typer.Abort):
+        typer.echo("Organization cancelled. No files modified.")
+        return
+    except ScanError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    interrupted = False
+
+    def request_stop(*_: object) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    if current_thread() is main_thread():
+        # Let execution reach a checkpoint and keep confirmed results available
+        # even when SIGINT arrives during an outcome write.
+        previous_handler = signal.signal(signal.SIGINT, request_stop)
+        try:
+            batch = execute_plan(plan, cancelled=lambda: interrupted)
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+    else:
+        batch = execute_plan(plan)
+    for operation in batch.operations:
+        if operation.entry.status is ScanStatus.READY:
+            typer.echo(
+                f"{operation.status.value.capitalize()}: "
+                f"{str(operation.entry.source_path)!r} · {operation.explanation}"
+            )
+    counts = batch.counts()
+    typer.echo(
+        f"Moved: {counts[OperationStatus.MOVED]} | "
+        f"Unchanged: {counts[OperationStatus.UNCHANGED]} | "
+        f"Failed: {counts[OperationStatus.FAILED]} | "
+        f"Uncertain: {counts[OperationStatus.UNCERTAIN]}"
+    )
+    if batch.stopped:
+        typer.echo(f"Batch stopped: {batch.stopped}", err=True)
+    if (
+        batch.stopped
+        or counts[OperationStatus.FAILED]
+        or counts[OperationStatus.UNCERTAIN]
+    ):
+        raise typer.Exit(1)

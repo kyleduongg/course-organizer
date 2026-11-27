@@ -31,7 +31,11 @@ class FileClassificationResult:
 
 
 def classify_file(
-    path: str | Path, courses: Iterable[str], *, inspect_content: bool = False
+    path: str | Path,
+    courses: Iterable[str],
+    *,
+    inspect_content: bool = False,
+    source_fd: int | None = None,
 ) -> FileClassificationResult:
     """Propose a course conservatively; conflicts always require manual review."""
     registered = tuple(courses)
@@ -51,7 +55,7 @@ def classify_file(
         return FileClassificationResult(
             base, source, base.explanation or "Classification complete."
         )
-    content = detect_pdf_course(Path(path), registered)
+    content = detect_pdf_course(Path(path), registered, source_fd=source_fd)
     conflict = bool(
         base.course_code and any(code != base.course_code for code in content.matches)
     )
