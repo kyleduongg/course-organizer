@@ -40,6 +40,20 @@ class ClassificationResult:
     explanation: str | None
 
 
+NUMBER_REQUIRED_TYPES = frozenset(
+    {
+        MaterialType.LECTURE,
+        MaterialType.TRANSCRIPT,
+        MaterialType.HOMEWORK,
+        MaterialType.HOMEWORK_SOLUTIONS,
+        MaterialType.EXAM,
+        MaterialType.EXAM_SOLUTIONS,
+        MaterialType.PRACTICE_EXAM,
+    }
+)
+MAX_MATERIAL_NUMBER = 999
+
+
 # Conservative automatic-organization eligibility, not content validation.
 ACADEMIC_EXTENSIONS = frozenset(
     {
@@ -83,7 +97,9 @@ def _number(text: str, pattern: str) -> int | None:
         text,
     )
     matches = re.finditer(r"(?<![a-z0-9])" + pattern + r"\s*([0-9]+)(?![a-z0-9])", text)
-    numbers = {int(match[1]) for match in matches if 0 < int(match[1]) < 1000}
+    numbers = {
+        int(match[1]) for match in matches if 0 < int(match[1]) <= MAX_MATERIAL_NUMBER
+    }
     return numbers.pop() if len(numbers) == 1 else None
 
 
@@ -181,16 +197,7 @@ def classification_reasons(
     reasons = [] if course else ["No registered course found."]
     if kind is MaterialType.UNKNOWN:
         reasons.append("No reliable material category found.")
-    numbered = {
-        MaterialType.LECTURE,
-        MaterialType.TRANSCRIPT,
-        MaterialType.HOMEWORK,
-        MaterialType.HOMEWORK_SOLUTIONS,
-        MaterialType.EXAM,
-        MaterialType.EXAM_SOLUTIONS,
-        MaterialType.PRACTICE_EXAM,
-    }
-    if kind in numbered and number is None:
+    if kind in NUMBER_REQUIRED_TYPES and number is None:
         reasons.append("Material number is missing or ambiguous.")
     if not extension:
         reasons.append("File extension is missing.")

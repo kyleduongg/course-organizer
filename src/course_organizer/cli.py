@@ -302,10 +302,14 @@ def scan(
         bool,
         typer.Option("--inspect-content", help="Inspect up to three local PDF pages."),
     ] = False,
+    interactive: Annotated[
+        bool, typer.Option("--interactive", help="Review incomplete classifications.")
+    ] = False,
 ) -> None:
     """Preview organization for files in a directory."""
     from rich.text import Text
 
+    from course_organizer.file_classifier import DetectionSource
     from course_organizer.scanner import ScanError, scan_directory
 
     config = require_config()
@@ -316,6 +320,11 @@ def scan(
     except ScanError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
+
+    if interactive:
+        from course_organizer.manual import review_scan
+
+        result = review_scan(result, config, read=input, write=typer.echo)
 
     console = Console()
     table = Table(title=f"Organization Preview · {config.active_quarter}")
@@ -338,11 +347,14 @@ def scan(
         status = entry.status.value
         if entry.explanation != "Classification complete.":
             status += "\n" + entry.explanation
+        detection = entry.detection_source.value if entry.detection_source else ""
+        if entry.manual_fields and entry.detection_source is not DetectionSource.MANUAL:
+            detection = f"{detection} + Manual" if detection else "Manual"
         values = (
             entry.source_path.relative_to(result.source_directory).as_posix(),
             (classification.course_code or "") if classification else "",
             material,
-            entry.detection_source.value if entry.detection_source else "",
+            detection,
             entry.relative_destination.as_posix() if entry.relative_destination else "",
             status,
         )

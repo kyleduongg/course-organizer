@@ -9,7 +9,11 @@ from pathlib import Path
 
 from course_organizer.classifier import ACADEMIC_EXTENSIONS, ClassificationResult
 from course_organizer.config import Config, config_path
-from course_organizer.file_classifier import DetectionSource, classify_file
+from course_organizer.file_classifier import (
+    DetectionSource,
+    FileClassificationResult,
+    classify_file,
+)
 from course_organizer.filesystem import open_directory_no_follow
 from course_organizer.naming import generate_destination
 
@@ -37,6 +41,8 @@ class ScanEntry:
     detection_source: DetectionSource | None = None
     relative_destination: Path | None = None
     absolute_destination: Path | None = None
+    automatic_evidence: FileClassificationResult | None = None
+    manual_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,36 +146,78 @@ def _scan_file(path: Path, config: Config, inspect_content: bool) -> ScanEntry:
         inspect_content=inspect_content and path.suffix.lower() == ".pdf",
     )
     classification = detected.classification
-    if classification.extension not in ACADEMIC_EXTENSIONS:
-        status = ScanStatus.UNSUPPORTED
-        explanation = "Unsupported academic file extension."
-        relative = absolute = None
-    elif not classification.complete:
-        status = ScanStatus.NEEDS_REVIEW
-        explanation = detected.explanation
-        relative = absolute = None
-    else:
-        proposal = generate_destination(classification, config, resolve_symlinks=False)
-        relative = proposal.relative_destination
-        absolute = proposal.absolute_destination
-        if relative is None or absolute is None:
-            status = ScanStatus.ERROR
-            explanation = proposal.explanation or "Cannot generate a safe destination."
-        else:
-            issue = _destination_issue(config.destination, relative)
-            status, explanation = issue or (ScanStatus.READY, detected.explanation)
-            if status is ScanStatus.ERROR:
-                relative = absolute = None
-    return ScanEntry(
+    entry = ScanEntry(
         path,
         path.name,
-        status,
-        explanation,
+        ScanStatus.NEEDS_REVIEW,
+        detected.explanation,
         classification,
         detected.detection_source,
-        relative,
-        absolute,
     )
+    if classification.extension not in ACADEMIC_EXTENSIONS:
+        return replace(
+            entry,
+            status=ScanStatus.UNSUPPORTED,
+            explanation="Unsupported academic file extension.",
+        )
+    if not classification.complete:
+        return replace(entry, automatic_evidence=detected)
+    return propose_destination(entry, classification, config)
+
+
+def propose_destination(
+    entry: ScanEntry, classification: ClassificationResult, config: Config
+) -> ScanEntry:
+    """Apply the scanner's naming and destination checks."""
+    proposal = generate_destination(classification, config, resolve_symlinks=False)
+    relative = proposal.relative_destination
+    absolute = proposal.absolute_destination
+    if relative is None or absolute is None:
+        status = ScanStatus.ERROR
+        explanation = proposal.explanation or "Cannot generate a safe destination."
+    else:
+        issue = _destination_issue(config.destination, relative)
+        status, explanation = issue or (ScanStatus.READY, entry.explanation)
+    return replace(
+        entry,
+        classification=classification,
+        status=status,
+        explanation=explanation,
+        relative_destination=relative if status is not ScanStatus.ERROR else None,
+        absolute_destination=absolute if status is not ScanStatus.ERROR else None,
+    )
+
+
+def review_source_issue(path: Path, root: Path, config: Config) -> str | None:
+    """Recheck that a pending source is still an eligible regular file."""
+    if not path.is_relative_to(root):
+        return "Source path is outside the scanned directory."
+    relative = path.relative_to(root)
+    settings = Path(os.path.abspath(config_path()))
+    try:
+        if (
+            any(part.startswith(".") for part in relative.parts)
+            or path.is_relative_to(config.destination)
+            or path in {settings, settings.resolve()}
+            or (
+                settings.parent != root
+                and settings.parent.is_relative_to(root)
+                and path.is_relative_to(settings.parent)
+            )
+        ):
+            return "Source is hidden or belongs to the destination or configuration."
+        _source_directory(path.parent)
+        info = path.lstat()
+        if (
+            _is_link(info)
+            or not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN
+            or not os.access(path, os.R_OK)
+        ):
+            return "Source is no longer a readable, visible regular file."
+    except (OSError, RuntimeError, ScanError) as exc:
+        return f"Cannot check source: {exc}"
+    return None
 
 
 def scan_directory(
@@ -288,6 +336,15 @@ def scan_directory(
                     )
                 )
 
+    entries.sort(key=lambda entry: entry.source_path.relative_to(root).as_posix())
+    return finalize_scan(root, entries, files_examined)
+
+
+def finalize_scan(
+    root: Path, entries: list[ScanEntry], files_examined: int
+) -> ScanResult:
+    """Mark shared destinations and rebuild counts for the current proposals."""
+    batch_reason = "Multiple source files target this destination."
     targets = Counter(
         str(entry.relative_destination).casefold()
         for entry in entries
@@ -298,13 +355,14 @@ def scan_directory(
             entry.relative_destination is not None
             and targets[str(entry.relative_destination).casefold()] > 1
         ):
-            reason = "Multiple source files target this destination."
+            reason = batch_reason
             if entry.status is ScanStatus.COLLISION:
+                if entry.explanation.startswith(batch_reason):
+                    continue
                 reason += " " + entry.explanation
             entries[index] = replace(
                 entry, status=ScanStatus.COLLISION, explanation=reason
             )
-    entries.sort(key=lambda entry: entry.source_path.relative_to(root).as_posix())
     counts = Counter(entry.status for entry in entries)
     return ScanResult(
         root,

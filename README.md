@@ -235,9 +235,78 @@ existing entries below the configured destination root. A file, directory, or
 symbolic link at the proposed filename is a collision. A non-directory or
 symbolic-link parent makes the proposal unsafe. All files in a proposed collision
 are flagged. A Ready row is a point-in-time preview for later approval. Scanning
-creates no directories and changes no files or configuration. Interactive
-classification, movement, collision resolution, content hashing, duplicate
-detection, revisions, and undo are deferred.
+creates no directories and changes no files or configuration. File movement,
+collision resolution, content hashing, duplicate detection, revisions, and undo
+are deferred.
+
+### Interactive manual classification
+
+```bash
+uv run course-organizer scan /path/to/source --interactive
+uv run course-organizer scan /path/to/source --inspect-content --interactive
+uv run course-organizer scan /path/to/source --recursive --inspect-content --interactive
+```
+
+After the automatic scan, interactive review shows each **Needs review** file
+with its relative path, current classification, and explanation. Use the
+numbered menu to choose a course from the active quarter when course evidence is
+missing, ambiguous, or conflicting. A single registered course still requires
+an explicit choice. If the active quarter is empty, register a course with
+`course-organizer course add COURSE` and run the scan again.
+
+Review keeps detected course, category, and number values when they are usable.
+Choose from the numbered material menu when the category is unknown. For a
+missing required number, enter an integer from 1 to 999. When prompted for an
+optional flashcard number, press Enter to retain a name based on the original
+filename. At any prompt, type `s` to skip that file or `q` to stop review. A
+skipped or partially answered file keeps its original **Needs review** status.
+End-of-input and Ctrl+C during a prompt stop review and show the final preview
+with any completed decisions. Redirected input can supply one answer per line.
+
+The final preview identifies manual classifications and shows updated status
+counts. Manual proposals use the same destination checks as automatic ones.
+When a manual proposal shares a destination with another proposal, both rows
+show **Collision**, including a row that was previously **Ready**. Existing
+destination entries also cause collisions. Decisions live only in the current
+scan result and are discarded when the command exits. All files and settings
+remain untouched.
+
+### Interactive scan verification
+
+Run from the repository root in Bash. This example resolves a batch collision
+and a missing homework number using temporary files and isolated settings.
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  export COURSE_ORGANIZER_CONFIG="$scratch/settings/config.json"
+  co() { uv run course-organizer "$@"; }
+  mkdir "$scratch/source"
+  printf 'synthetic automatic slides\n' > "$scratch/source/DSC140A lecture 1.txt"
+  printf 'synthetic unassigned slides\n' > "$scratch/source/lecture 1.txt"
+  printf 'synthetic homework\n' > "$scratch/source/DSC140A homework.txt"
+  co init --quarter fall2026 --destination "$scratch/Academic"
+  co course add DSC140A
+  cp "$COURSE_ORGANIZER_CONFIG" "$scratch/config-before.json"
+  cp -R "$scratch/source" "$scratch/source-before"
+
+  co scan "$scratch/source"
+  printf '3\n1\n' | co scan "$scratch/source" --interactive
+  co scan "$scratch/source"
+
+  diff -r "$scratch/source-before" "$scratch/source"
+  cmp "$scratch/config-before.json" "$COURSE_ORGANIZER_CONFIG"
+  test ! -e "$scratch/Academic"
+)
+```
+
+Both automatic previews report one Ready file and two Needs review files. In
+the interactive preview, `3` supplies the homework number and `1` selects
+DSC140A for the unassigned lecture. The final counts are one Ready file,
+two Collisions, and zero Needs review files. To answer at the terminal, run the
+interactive command without the `printf` pipe.
 
 ### Manual scan verification
 

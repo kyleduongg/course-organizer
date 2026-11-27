@@ -312,3 +312,45 @@ def test_classify_invalid_configuration(isolated_config: Path) -> None:
     assert result.exit_code == 1
     assert "Cannot load" in result.output
     assert isolated_config.read_text() == "broken"
+
+
+def test_interactive_scan_is_read_only(tmp_path: Path, isolated_config: Path) -> None:
+    destination = tmp_path / "Academic"
+    assert (
+        runner.invoke(
+            app, ["init", "--quarter", "fall2026", "--destination", str(destination)]
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(app, ["course", "add", "DSC140A"]).exit_code == 0
+    source = tmp_path / "source"
+    nested = source / "nested"
+    nested.mkdir(parents=True)
+    path = nested / "lecture 5.txt"
+    path.write_bytes(b"synthetic slides")
+    config_before = isolated_config.read_bytes()
+    args = ["scan", str(source), "--recursive", "--inspect-content"]
+
+    automatic = runner.invoke(app, args)
+    assert automatic.exit_code == 0
+    assert "Needs review: 1" in automatic.output
+    assert "Select course" not in automatic.output
+    reviewed = runner.invoke(
+        app, [*args, "--interactive"], input="1\n", terminal_width=140
+    )
+    assert reviewed.exit_code == 0, reviewed.output
+    assert "Reviewing 'nested/lecture 5.txt'" in reviewed.output
+    assert "Ready: 1" in reviewed.output
+    assert "Needs review: 0" in reviewed.output
+    assert "Manual" in reviewed.output
+    assert "No files have been modified." in reviewed.output
+    assert runner.invoke(app, args).output == automatic.output
+
+    ended = runner.invoke(app, [*args, "--interactive"], input="")
+    assert ended.exit_code == 0
+    assert "Interactive review stopped." in ended.output
+    assert "Needs review: 1" in ended.output
+    assert isolated_config.read_bytes() == config_before
+    assert list(source.rglob("*")) == [nested, path]
+    assert path.read_bytes() == b"synthetic slides"
+    assert not destination.exists()

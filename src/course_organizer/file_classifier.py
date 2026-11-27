@@ -14,6 +14,7 @@ from course_organizer.content import ContentResult, detect_pdf_course
 
 
 class DetectionSource(str, Enum):
+    MANUAL = "Manual"
     FILENAME = "Filename"
     PDF_CONTENT = "PDF content"
     UNRESOLVED = "Unresolved"
@@ -26,6 +27,7 @@ class FileClassificationResult:
     detection_source: DetectionSource
     explanation: str
     content: ContentResult | None = None
+    filename_classification: ClassificationResult | None = None
 
 
 def classify_file(
@@ -60,7 +62,7 @@ def classify_file(
         )
         result = replace(base, course_code=None, complete=False, explanation=reason)
         return FileClassificationResult(
-            result, DetectionSource.AMBIGUOUS, reason, content
+            result, DetectionSource.AMBIGUOUS, reason, content, base
         )
     if base.course_code is None and content.course_code:
         reasons = classification_reasons(
