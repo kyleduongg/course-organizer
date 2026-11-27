@@ -13,7 +13,7 @@ from pathlib import Path
 from course_organizer.classifier import ClassificationResult, MaterialType
 from course_organizer.config import Config
 from course_organizer.duplicates import DuplicateEvidence, MatchKind
-from course_organizer.filesystem import FileIdentity, directory_fd
+from course_organizer.filesystem import FileIdentity, directory_fd, directory_identity
 from course_organizer.hashing import hash_file, regular_identity
 from course_organizer.naming import NamingResult
 
@@ -144,11 +144,6 @@ def _inventory_directory(
         finally:
             if parent != anchor:
                 os.close(parent)
-
-
-def directory_identity(parent: int) -> tuple[int, int]:
-    info = os.fstat(parent)
-    return info.st_dev, info.st_ino
 
 
 def _version_identities(

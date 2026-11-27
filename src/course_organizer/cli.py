@@ -1,8 +1,11 @@
 """Command-line interface for course-organizer."""
 
+import os
 import signal
 import sys
 from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 from threading import current_thread, main_thread
@@ -658,22 +661,8 @@ def organize(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
 
-    interrupted = False
-
-    def request_stop(*_: object) -> None:
-        nonlocal interrupted
-        interrupted = True
-
-    if current_thread() is main_thread():
-        # Let execution reach a checkpoint and keep confirmed results available
-        # even when SIGINT arrives during an outcome write.
-        previous_handler = signal.signal(signal.SIGINT, request_stop)
-        try:
-            batch = execute_plan(plan, cancelled=lambda: interrupted)
-        finally:
-            signal.signal(signal.SIGINT, previous_handler)
-    else:
-        batch = execute_plan(plan)
+    with _interrupt_checkpoint() as cancelled:
+        batch = execute_plan(plan, cancelled=cancelled)
     for operation in batch.operations:
         if operation.entry.status is ScanStatus.READY:
             typer.echo(
@@ -694,4 +683,149 @@ def organize(
         or counts[OperationStatus.FAILED]
         or counts[OperationStatus.UNCERTAIN]
     ):
+        raise typer.Exit(1)
+
+
+@contextmanager
+def _interrupt_checkpoint() -> Iterator[Callable[[], bool]]:
+    interrupted = False
+
+    def request_stop(*_: object) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    if current_thread() is not main_thread():
+        yield lambda: False
+        return
+    # Keep confirmed outcomes available if SIGINT arrives during a journal write.
+    previous_handler = signal.signal(signal.SIGINT, request_stop)
+    try:
+        yield lambda: interrupted
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+
+
+@app.command()
+def history(
+    batch: Annotated[
+        str | None, typer.Option("--batch", help="Batch ID or unique prefix.")
+    ] = None,
+) -> None:
+    """Inspect organization batches and their journal-reported undo status."""
+    from course_organizer.history import (
+        history_batches,
+        history_path,
+        read_history,
+        select_batch,
+    )
+    from course_organizer.undo import journal_exclusion
+
+    try:
+        snapshot = read_history(history_path())
+        batches = history_batches(snapshot.moves)
+        if batch is not None:
+            batches = (select_batch(batches, batch),)
+    except OSError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    if not batches:
+        typer.echo("No organization history.")
+        return
+    typer.echo(
+        "Journal-reported eligibility only. File availability and contents have not been verified."
+    )
+    settings = Path(os.path.abspath(config_path()))
+    for item in reversed(batches):
+        first = item.first
+        outcomes = Counter(move.status for move in item.moves)
+        undos = Counter(move.undo_status for move in item.moves)
+        reasons = tuple(
+            journal_exclusion(move, item, snapshot, settings) for move in item.moves
+        )
+        typer.echo(
+            f"Batch {item.batch_id} | {first.timestamp} | {first.quarter}\n"
+            f"  Source directory: {str(first.source_directory)!r}\n"
+            f"  Academic root: {str(first.destination_root)!r}\n"
+            f"  Moved: {outcomes['moved']} | Failed: {outcomes['failed']} | "
+            f"Uncertain: {outcomes['uncertain']} | Pending: {outcomes['pending']} | "
+            f"Restored: {undos['restored']} | Potentially eligible: {reasons.count(None)}\n"
+            f"  Undo attempts with latest status — Failed: {undos['failed']} | "
+            f"Uncertain: {undos['uncertain']} | Pending: {undos['pending']}"
+        )
+        if batch is not None:
+            for move, reason in zip(item.moves, reasons, strict=True):
+                typer.echo(
+                    f"  {str(move.source)!r} -> {str(move.destination)!r}\n"
+                    f"    Operation {move.operation_id}: {move.status} | Undo: {move.undo_status}\n"
+                    f"    {reason or 'Potentially eligible for undo.'}"
+                )
+                if move.explanation:
+                    typer.echo(f"    Organization outcome: {move.explanation!r}")
+                if move.undo_explanation:
+                    typer.echo(f"    Undo outcome: {move.undo_explanation!r}")
+
+
+@app.command()
+def undo(
+    batch: Annotated[
+        str | None, typer.Option("--batch", help="Batch ID or unique prefix.")
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Show the plan without confirmation or writes."),
+    ] = False,
+) -> None:
+    """Restore confirmed moves to their exact original paths."""
+    from course_organizer.undo import UndoStatus, build_undo_plan, execute_undo
+
+    try:
+        plan = build_undo_plan(batch)
+        if plan is None:
+            typer.echo("No operations are available for undo.")
+            return
+        typer.echo(f"Undo plan for organization batch {plan.batch.batch_id}")
+        for entry in plan.entries:
+            move = entry.move
+            typer.echo(
+                f"{entry.status.value.capitalize()}: "
+                f"{str(move.destination)!r} -> {str(move.source)!r} · {entry.explanation}"
+            )
+        ready = sum(entry.status is UndoStatus.READY for entry in plan.entries)
+        excluded = len(plan.entries) - ready
+        typer.echo(f"{ready} Ready | {excluded} excluded")
+        if dry_run:
+            typer.echo("Dry run. No files modified.")
+            return
+        if not ready:
+            typer.echo("No operations are available for undo in this batch.")
+            return
+        if excluded:
+            typer.echo("Partial undo. Approval applies only to the Ready files.")
+        if not _approval_terminal():
+            typer.echo("Undo cancelled. Approval requires a terminal.", err=True)
+            raise typer.Exit(1)
+        if not typer.confirm(f"Restore these {ready} Ready files?", default=False):
+            typer.echo("Undo cancelled. No files modified.")
+            return
+    except (EOFError, KeyboardInterrupt, typer.Abort):
+        typer.echo("Undo cancelled. No files modified.")
+        return
+    except OSError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    with _interrupt_checkpoint() as cancelled:
+        result = execute_undo(plan, cancelled=cancelled)
+    for entry in result.operations:
+        typer.echo(
+            f"{entry.status.value.capitalize()}: {str(entry.move.source)!r} · {entry.explanation}"
+        )
+    counts = Counter(entry.status for entry in result.operations)
+    typer.echo(
+        f"Restored: {counts[UndoStatus.RESTORED]} | Failed: {counts[UndoStatus.FAILED]} | "
+        f"Uncertain: {counts[UndoStatus.UNCERTAIN]} | Unattempted: {ready - len(result.operations)}"
+    )
+    if result.stopped:
+        typer.echo(f"Batch stopped: {result.stopped}", err=True)
+    if result.stopped or counts[UndoStatus.FAILED] or counts[UndoStatus.UNCERTAIN]:
         raise typer.Exit(1)

@@ -2,7 +2,7 @@
 
 A Python 3.11 CLI for configuring academic quarters and courses and classifying
 academic files, with directory-wide previews, optional local PDF text detection,
-and file organization after explicit approval.
+and file organization and undo after explicit approval.
 
 ## Usage
 
@@ -21,6 +21,8 @@ uv run course-organizer course add DSC180B
 uv run course-organizer quarter list
 uv run course-organizer quarter set fall2026
 uv run course-organizer config show
+uv run course-organizer history
+uv run course-organizer undo --dry-run
 ```
 
 Quarters use a lowercase season (`fall`, `winter`, `spring`, or `summer`) followed
@@ -607,6 +609,138 @@ recovery. A torn journal record prevents new movement until the journal is
 repaired. Keep the journal and both available file names when investigating an
 uncertain outcome.
 
+### Inspect history and undo moves
+
+```bash
+uv run course-organizer history
+uv run course-organizer history --batch BATCH_ID
+uv run course-organizer undo
+uv run course-organizer undo --dry-run
+uv run course-organizer undo --batch BATCH_ID
+uv run course-organizer undo --batch BATCH_ID --dry-run
+```
+
+History lists batches and reports confirmed moves, failed, uncertain, and
+pending operations, and restorations. A batch view shows both recorded paths
+and the latest undo outcome for each operation. History uses only journal
+evidence. Run an undo preview to check whether the files still exist and
+match their recorded SHA-256 digests. History and undo previews work with the
+journal associated with the current `COURSE_ORGANIZER_CONFIG` and leave a
+missing journal and settings directory absent.
+
+Batch references accept full IDs and unique prefixes. With no batch argument,
+undo selects the newest batch in journal event order with confirmed moves
+that have not been restored. If its paths are blocked or its undo is
+unresolved, it stays selected. Use `--batch` to inspect or undo an earlier
+batch. Historical paths come from the journal, so changing the active quarter
+before preview does not affect which files an earlier batch can restore.
+
+Undo shows each organized path and its exact original source path and
+filename, including files classified manually, versioned homework, and
+solutions. A dry run verifies and displays the plan without asking for
+approval or writing any events. Actual undo requires interactive confirmation,
+defaults to No, and offers partial restoration when only some files are Ready.
+Occupied restorations, including case-insensitive matches, are excluded.
+Pending and uncertain moves or undo attempts require manual investigation.
+An unresolved operation can also block other operations with overlapping paths.
+
+After confirmation, undo locks and revalidates the journal and checks the
+configuration, directory identities, file identity, SHA-256 digest, and
+original path again. Undo requires the original source directory and its
+parent directories to still exist. It refuses symlinks, unsafe or ambiguous
+paths, and cross-filesystem restorations. It establishes and verifies an
+exclusive hard link at the original path and synchronizes it before removing
+the organized name. The inode retains its contents, owner, mode, modification
+time, and metadata such as extended attributes. Reads may update access time,
+and link changes update inode change time. Empty academic directories remain
+in place.
+
+Earlier organization events remain byte-for-byte intact. Undo appends
+version-2 `undo_intended` events and synchronized `undo_restored`,
+`undo_failed`, or `undo_uncertain` outcomes. Each attempt has its own operation
+and undo batch IDs and references the original organization operation and
+batch. The command stops if an outcome becomes uncertain, including when it
+cannot confirm that a restoration outcome was written durably. It preserves
+the available paths for inspection. A confirmed failed attempt can be retried
+after its paths pass verification again. There is no automatic recovery or
+redo. Advisory locking coordinates course-organizer commands. Other processes
+can still change files or directories between checks and filesystem calls.
+
+#### Verify undo with synthetic files
+
+Run this in an interactive Bash terminal from the repository root. Answer
+**y** at the first organize prompt, press **Enter** to decline the first undo,
+then answer **y** to restore that batch. Answer **y** for both versioned homework
+prompts and for the final organize prompt. The two blocked undo commands finish
+without a prompt. The subshell uses a new temporary directory for all files.
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  export COURSE_ORGANIZER_CONFIG="$scratch/config.json"
+  co() { uv run course-organizer "$@"; }
+  inbox="$scratch/inbox"
+  academic="$scratch/Academic"
+  hw="$academic/fall2026/DSC190/Homework/Homework03"
+  journal="$scratch/.config.json.operations.jsonl"
+  mkdir -p "$inbox" "$hw"
+  co init --quarter fall2026 --destination "$academic"
+  co course add DSC190
+
+  original="$inbox/DSC190 lecture 1 (my download).pdf"
+  organized="$academic/fall2026/DSC190/Lectures/Lecture01/slides.pdf"
+  printf 'synthetic lecture\n' > "$scratch/expected"
+  cp "$scratch/expected" "$original"
+  printf 'preexisting academic file\n' > "$hw/homework.pdf"
+  cp "$hw/homework.pdf" "$scratch/previous-homework"
+  co organize "$inbox"
+  batch=$(uv run python -c 'import json, sys; print(json.loads(open(sys.argv[1]).readline())["batch_id"])' "$journal")
+  co history
+  co history --batch "$batch"
+  cp "$journal" "$scratch/before-undo"
+  co undo --batch "$batch" --dry-run
+  cmp "$scratch/before-undo" "$journal"
+  co undo --batch "$batch"  # Press Enter to decline.
+  cmp "$scratch/before-undo" "$journal"
+  test ! -e "$original"
+  cmp "$scratch/expected" "$organized"
+  co undo --batch "$batch"  # Enter y.
+  cmp "$scratch/expected" "$original"
+  cmp "$scratch/previous-homework" "$hw/homework.pdf"
+  test ! -e "$organized"
+  test -d "$(dirname "$organized")"
+  co history --batch "$batch"
+  co undo --batch "$batch"  # Already restored.
+  mv "$original" "$scratch/verified-original.pdf"
+
+  revision="$inbox/DSC190 hw3 (revision 2).pdf"
+  printf 'synthetic homework revision\n' > "$scratch/expected-revision"
+  cp "$scratch/expected-revision" "$revision"
+  co organize "$inbox" --version-homework
+  cmp "$scratch/expected-revision" "$hw/homework_v2.pdf"
+  co undo
+  cmp "$scratch/expected-revision" "$revision"
+  cmp "$scratch/previous-homework" "$hw/homework.pdf"
+  test ! -e "$hw/homework_v2.pdf"
+  mv "$revision" "$scratch/verified-revision.pdf"
+
+  cp "$scratch/expected" "$original"
+  co organize "$inbox"
+  printf 'late occupant\n' > "$original"
+  co undo  # Original path occupied.
+  test "$(cat "$original")" = 'late occupant'
+  cmp "$scratch/expected" "$organized"
+  mv "$original" "$scratch/occupant.pdf"
+  printf 'changed organized contents\n' > "$organized"
+  co undo  # SHA-256 differs.
+  test ! -e "$original"
+  test "$(cat "$organized")" = 'changed organized contents'
+  co history
+  printf 'Synthetic verification files: %s\n' "$scratch"
+)
+```
+
 ### Manual organization verification
 
 Run the following block from the repository root in an interactive Bash
@@ -817,7 +951,7 @@ uv run course-organizer organize /path/to/source --recursive --inspect-content -
   filesystem support. Movement still requires source and destination on the
   same filesystem.
 - The journal records the original path and actual approved destination in its
-  existing format. Undo is unavailable.
+  existing format. Undo can restore the original filename from that record.
 
 ### Verify with synthetic files
 

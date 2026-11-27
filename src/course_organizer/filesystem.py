@@ -1,5 +1,6 @@
 """Descriptor-relative filesystem helpers."""
 
+import errno
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -63,3 +64,34 @@ def directory_fd(path: Path) -> Iterator[int]:
 
 def open_regular_candidate(parent: int, name: str) -> int:
     return os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+
+
+def identity_at(parent: int, name: str) -> FileIdentity:
+    return FileIdentity.from_stat(os.stat(name, dir_fd=parent, follow_symlinks=False))
+
+
+def case_matches(parent: int, name: str) -> set[str]:
+    return {
+        entry for entry in os.listdir(parent) if entry.casefold() == name.casefold()
+    }
+
+
+def directory_identity(parent: int) -> tuple[int, int]:
+    info = os.fstat(parent)
+    return info.st_dev, info.st_ino
+
+
+# Other errors, such as EIO, can be reported after a link has been established.
+LINK_NO_MUTATION_ERRORS = frozenset(
+    (
+        errno.EACCES,
+        errno.EEXIST,
+        errno.EMLINK,
+        errno.ENOENT,
+        errno.ENOSPC,
+        errno.EPERM,
+        errno.EROFS,
+        errno.EXDEV,
+        errno.EOPNOTSUPP,
+    )
+)

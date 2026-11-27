@@ -18,8 +18,12 @@ from course_organizer.classifier import (
 )
 from course_organizer.config import Config, ConfigError, config_path, load_config
 from course_organizer.filesystem import (
+    LINK_NO_MUTATION_ERRORS,
     FileIdentity,
+    case_matches,
     directory_fd,
+    directory_identity,
+    identity_at,
     open_regular_candidate,
 )
 from course_organizer.hashing import hash_descriptor
@@ -43,7 +47,6 @@ from course_organizer.versioning import (
     VersionDecision,
     VersionInventory,
     VersionStatus,
-    directory_identity,
     homework_family,
     verify_inventory,
 )
@@ -174,20 +177,10 @@ MOVEMENT_SUPPORTED = (
 )
 
 
-def _identity_at(parent: int, name: str) -> FileIdentity:
-    return FileIdentity.from_stat(os.stat(name, dir_fd=parent, follow_symlinks=False))
-
-
 def _same_directory(path: Path, descriptor: int) -> None:
     with directory_fd(path) as current:
         if not os.path.samestat(os.fstat(current), os.fstat(descriptor)):
             raise OSError(f"Directory changed during movement: {path}")
-
-
-def _case_matches(parent: int, name: str) -> set[str]:
-    return {
-        entry for entry in os.listdir(parent) if entry.casefold() == name.casefold()
-    }
 
 
 @contextmanager
@@ -198,7 +191,7 @@ def _destination_parent(
     with ExitStack() as stack:
         parent = stack.enter_context(directory_fd(Path(root.anchor)))
         for index, part in enumerate(destination.parent.parts[1:], 2):
-            if index > len(root.parts) and _case_matches(parent, part) - {part}:
+            if index > len(root.parts) and case_matches(parent, part) - {part}:
                 raise OSError(f"Case-insensitive destination parent conflict: {part}")
             try:
                 child = os.open(
@@ -370,7 +363,7 @@ def _move_one(
                     "Source no longer matches the approved homework content. Scan again."
                 )
             os.fsync(source_fd)
-            if _identity_at(source_parent, source.name) != identity:
+            if identity_at(source_parent, source.name) != identity:
                 raise OSError("Source changed during verification.")
             intent = replace(intent, sha256=digest)
             intent_started = True
@@ -390,9 +383,9 @@ def _move_one(
             _verify_source_root(plan)
             _same_directory(source.parent, source_parent)
             _verify_destination_parent(plan.settings.destination, destination, parent)
-            if _case_matches(parent, destination.name):
+            if case_matches(parent, destination.name):
                 raise FileExistsError(f"Destination is occupied: {destination}")
-            if _identity_at(source_parent, source.name) != identity:
+            if identity_at(source_parent, source.name) != identity:
                 raise OSError("Source changed before movement.")
             journal.verify()
             if cancelled():
@@ -410,24 +403,14 @@ def _move_one(
                 )
             except OSError as exc:
                 # Some filesystems can report an I/O failure after creating a link.
-                mutation_pending = exc.errno not in {
-                    errno.EACCES,
-                    errno.EEXIST,
-                    errno.EMLINK,
-                    errno.ENOENT,
-                    errno.ENOSPC,
-                    errno.EPERM,
-                    errno.EROFS,
-                    errno.EXDEV,
-                    errno.EOPNOTSUPP,
-                }
+                mutation_pending = exc.errno not in LINK_NO_MUTATION_ERRORS
                 if exc.errno == errno.EXDEV:
                     raise OSError(
                         "Cross-filesystem movement is unavailable. Choose a destination on the source filesystem."
                     ) from exc
                 raise
 
-            linked = _identity_at(parent, destination.name)
+            linked = identity_at(parent, destination.name)
             if (
                 linked
                 != replace(
@@ -445,9 +428,9 @@ def _move_one(
             _verify_destination_parent(plan.settings.destination, destination, parent)
             _same_directory(source.parent, source_parent)
             if (
-                _case_matches(parent, destination.name) != {destination.name}
-                or _identity_at(parent, destination.name) != linked
-                or _identity_at(source_parent, source.name) != linked
+                case_matches(parent, destination.name) != {destination.name}
+                or identity_at(parent, destination.name) != linked
+                or identity_at(source_parent, source.name) != linked
             ):
                 raise OSError(
                     "Source or destination changed after linking. Inspect both paths."
@@ -470,7 +453,7 @@ def _move_one(
             os.fsync(source_parent)
             _verify_destination_parent(plan.settings.destination, destination, parent)
             _same_directory(source.parent, source_parent)
-            final = _identity_at(parent, destination.name)
+            final = identity_at(parent, destination.name)
             if final != replace(
                 identity, changed_ns=final.changed_ns
             ) or final != FileIdentity.from_stat(os.fstat(source_fd)):
@@ -478,7 +461,7 @@ def _move_one(
                     "Destination changed after source removal. Inspect both paths."
                 )
             try:
-                _identity_at(source_parent, source.name)
+                identity_at(source_parent, source.name)
             except FileNotFoundError:
                 pass
             else:
