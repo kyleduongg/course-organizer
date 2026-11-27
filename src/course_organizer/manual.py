@@ -124,7 +124,7 @@ MATERIAL_TYPES = tuple(
 )
 
 
-def _parse_number(value: str, maximum: int) -> int | None:
+def parse_review_number(value: str, maximum: int) -> int | None:
     digits = value.lstrip("0")
     if re.fullmatch(r"[0-9]+", value) and 0 < len(digits) <= len(str(maximum)):
         number = int(digits)
@@ -160,7 +160,7 @@ def review_scan(
                 f"  {index}. {choice.value if isinstance(choice, MaterialType) else choice}"
             )
         while True:
-            selected = _parse_number(
+            selected = parse_review_number(
                 ask(f"{label} [number, s to skip, q to stop]: "), len(choices)
             )
             if selected is not None:
@@ -216,7 +216,7 @@ def review_scan(
                     )
                     if optional and not answer:
                         break
-                    number = _parse_number(answer, MAX_MATERIAL_NUMBER)
+                    number = parse_review_number(answer, MAX_MATERIAL_NUMBER)
                     if number is not None:
                         break
                     write(f"Enter a positive integer from 1 to {MAX_MATERIAL_NUMBER}.")

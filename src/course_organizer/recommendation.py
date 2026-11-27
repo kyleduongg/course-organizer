@@ -130,6 +130,8 @@ class RecommendationResult:
     unresolved_fields: tuple[RecommendationField, ...]
     explanations: tuple[str, ...]
     requires_user_approval: Literal[True] = True
+    candidate_path: Path | None = None
+    candidate_identity: FileIdentity | None = None
 
     @property
     def proposed_relative_destination(self) -> Path | None:
@@ -549,6 +551,8 @@ class RecommendationEngine:
             tuple(conflicts),
             tuple(unresolved),
             tuple(explanations),
+            candidate_path=path,
+            candidate_identity=candidate.identity,
         )
 
 
