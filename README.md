@@ -777,3 +777,98 @@ marks Fall active after the Winter query. The first scan and dry run project
 newly complete pairs for DSC140A Lectures 2 and 8. The final dry run excludes
 the duplicate Lecture 2 slide while counting the existing copy. The two
 different incoming Lecture 3 slide files collide, so Lecture 3 requires review.
+
+## Homework versions
+
+Use `--version-homework` with `scan` or `organize` to keep distinct revisions of
+homework assignments and solutions. The flag automatically performs SHA-256
+comparisons for homework. Add `--check-duplicates` to enable general duplicate
+checking as well. Allocation uses the final classification after interactive
+review.
+
+```bash
+uv run course-organizer scan /path/to/source --version-homework
+uv run course-organizer organize /path/to/source --version-homework --dry-run
+uv run course-organizer organize /path/to/source --recursive --inspect-content --interactive --check-duplicates --version-homework --show-pairs
+```
+
+- Each active quarter, registered course, assignment number, material type, and
+  supported extension has its own version sequence. The first PDF assignment
+  goes to `fall2026/DSC140A/Homework/Homework03/homework.pdf`. Later versions use
+  `homework_v2.pdf`, `homework_v3.pdf`, and so on. Solutions use `solutions.pdf`
+  and `solutions_v2.pdf` independently.
+- Distinct incoming files are allocated in source-relative path order, ordered
+  lexically and case-sensitively with `/` as the separator. Allocation starts
+  above the highest existing recognized version. An inventory with versions 1,
+  2, and 4 gets version 5 next. Numbers describe allocation order. Browser copy
+  suffixes and modification times do not establish instructor chronology or
+  identify the best revision.
+- Every identical incoming copy stays in place, even if none is organized yet.
+  A match to an existing version also stays in place, and the preview shows
+  the matching version's path. Homework and solutions are compared separately,
+  as are different extensions. Other material types retain their regular
+  collision behavior.
+- Scan and dry run are read-only. Organization prints the exact destination
+  and allocation explanation before terminal approval. The approved path stays
+  fixed. If a destination becomes occupied or the relevant version inventory
+  changes, the organizer refuses the affected move and preserves the source.
+  Unsafe occupants, ambiguous directory names, and failed verification also
+  require a fresh scan. Safe version verification requires descriptor-relative
+  filesystem support. Movement still requires source and destination on the
+  same filesystem.
+- The journal records the original path and actual approved destination in its
+  existing format. Undo is unavailable.
+
+### Verify with synthetic files
+
+Run this from the project directory in a terminal and confirm both
+`organize` prompts when the displayed paths match the example. All files,
+including the configuration and journal, live under a new temporary directory.
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  export COURSE_ORGANIZER_CONFIG="$scratch/config.json"
+  co() { uv run course-organizer "$@"; }
+
+  inbox="$scratch/inbox"
+  academic="$scratch/Academic"
+  hw="$academic/fall2026/DSC140A/Homework/Homework03"
+  mkdir -p "$inbox"
+  co init --quarter fall2026 --destination "$academic"
+  co course add DSC140A
+
+  printf 'assignment A\n' > "$inbox/DSC140A hw3 (1).pdf"
+  printf 'assignment B\n' > "$inbox/DSC140A hw3 (2).pdf"
+  printf 'identical download\n' > "$inbox/DSC140A hw3 (3).pdf"
+  cp "$inbox/DSC140A hw3 (3).pdf" "$inbox/DSC140A hw3 (4).pdf"
+  printf 'solution A\n' > "$inbox/DSC140A hw3 solutions (1).pdf"
+  printf 'solution B\n' > "$inbox/DSC140A hw3 solutions (2).pdf"
+  printf 'lecture A\n' > "$inbox/DSC140A lecture8 (1).pdf"
+  printf 'lecture B\n' > "$inbox/DSC140A lecture8 (2).pdf"
+
+  co scan "$inbox" --version-homework --show-pairs
+  co organize "$inbox" --version-homework --dry-run
+  co organize "$inbox" --version-homework
+  test "$(cat "$hw/homework.pdf")" = 'assignment A'
+  test "$(cat "$hw/homework_v2.pdf")" = 'assignment B'
+  test "$(cat "$hw/solutions.pdf")" = 'solution A'
+  test "$(cat "$hw/solutions_v2.pdf")" = 'solution B'
+
+  # Two earlier versions are present. The new bytes get version 3.
+  printf 'assignment C\n' > "$inbox/DSC140A hw3 (5).pdf"
+  cp "$hw/homework_v2.pdf" "$inbox/DSC140A hw3 (6).pdf"
+  co scan "$inbox" --version-homework --check-duplicates
+  co organize "$inbox" --version-homework
+  test "$(cat "$hw/homework.pdf")" = 'assignment A'
+  test "$(cat "$hw/homework_v2.pdf")" = 'assignment B'
+  test "$(cat "$hw/homework_v3.pdf")" = 'assignment C'
+  cmp "$hw/homework_v2.pdf" "$inbox/DSC140A hw3 (6).pdf"
+  cmp "$inbox/DSC140A hw3 (3).pdf" "$inbox/DSC140A hw3 (4).pdf"
+  test -f "$inbox/DSC140A lecture8 (1).pdf"
+  test -f "$inbox/DSC140A lecture8 (2).pdf"
+  grep -F 'homework_v3.pdf' "$scratch/.config.json.operations.jsonl"
+)
+```

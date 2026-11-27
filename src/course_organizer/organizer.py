@@ -37,6 +37,16 @@ from course_organizer.scanner import (
     ScanStatus,
     review_source_issue,
 )
+from course_organizer.versioning import (
+    ExistingVersion,
+    HomeworkFamily,
+    VersionDecision,
+    VersionInventory,
+    VersionStatus,
+    directory_identity,
+    homework_family,
+    verify_inventory,
+)
 
 
 @dataclass(frozen=True)
@@ -68,6 +78,7 @@ class OrganizationPlan:
     source_directory: Path
     root_identity: tuple[int, int] | None
     entries: tuple[ScanEntry, ...]
+    approved_versions: tuple[VersionDecision, ...] = ()
 
 
 class OperationStatus(str, Enum):
@@ -137,6 +148,11 @@ def build_plan(scan: ScanResult, config: Config) -> OrganizationPlan:
         scan.source_directory,
         scan.root_identity,
         tuple(entries),
+        tuple(
+            entry.version_decision
+            for entry in entries
+            if entry.status is ScanStatus.READY and entry.version_decision is not None
+        ),
     )
 
 
@@ -214,6 +230,10 @@ def _verify_destination_parent(root: Path, destination: Path, descriptor: int) -
             )
 
 
+class UnapprovedDestination(OSError):
+    """An entry has no valid authorization for its destination."""
+
+
 def _validate_entry(plan: OrganizationPlan, entry: ScanEntry, config: Config) -> None:
     source = entry.source_path
     if not source.is_absolute() or ".." in source.parts:
@@ -238,12 +258,49 @@ def _validate_entry(plan: OrganizationPlan, entry: ScanEntry, config: Config) ->
     ):
         raise OSError("Source has an invalid or incomplete academic classification.")
     proposal = generate_destination(classification, config, resolve_symlinks=False)
+    decision = entry.version_decision
+    if decision is not None:
+        family = homework_family(classification, config, proposal)
+        version = decision.version
+        if (
+            family is None
+            or decision not in plan.approved_versions
+            or decision.status is not VersionStatus.ALLOCATED
+            or decision.family != family
+            or decision.source.path != source
+            or decision.source.identity != entry.source_identity
+            or not decision.sha256
+            or version is None
+            or type(version) is not int
+            or version
+            != max((item.number for item in decision.inventory.versions), default=0)
+            + 1
+            + sum(
+                other.family == family
+                and other.source.path.as_posix() < source.as_posix()
+                for other in plan.approved_versions
+            )
+            or any(
+                item.sha256 == decision.sha256 for item in decision.inventory.versions
+            )
+            or decision.destination != family.destination_for(version)
+            or entry.absolute_destination != decision.destination
+            or entry.relative_destination
+            != decision.destination.relative_to(config.destination)
+        ):
+            raise UnapprovedDestination(
+                "Homework destination does not agree with the approved version allocation."
+            )
+        return
     if (
         proposal.absolute_destination is None
+        or any(item.source.path == source for item in plan.approved_versions)
         or proposal.absolute_destination != entry.absolute_destination
         or proposal.relative_destination != entry.relative_destination
     ):
-        raise OSError("Destination no longer agrees with the approved plan.")
+        raise UnapprovedDestination(
+            "Destination no longer agrees with the approved plan."
+        )
 
 
 def _verify_source_root(plan: OrganizationPlan) -> None:
@@ -258,6 +315,7 @@ def _move_one(
     entry: ScanEntry,
     journal: Journal,
     cancelled: Callable[[], bool],
+    moved_versions: dict[HomeworkFamily, VersionInventory],
 ) -> tuple[OperationResult, str | None]:
     identity = entry.source_identity
     source = entry.source_path
@@ -293,6 +351,11 @@ def _move_one(
         config = _current_config(plan)
         _validate_entry(plan, entry, config)
         _verify_source_root(plan)
+        decision = entry.version_decision
+        inventory = None
+        if decision is not None:
+            inventory = moved_versions.get(decision.family, decision.inventory)
+            verify_inventory(decision.family, config, inventory)
         with ExitStack() as stack:
             source_parent = stack.enter_context(directory_fd(source.parent))
             source_fd = open_regular_candidate(source_parent, source.name)
@@ -302,6 +365,10 @@ def _move_one(
             ) != identity or not stat.S_ISREG(identity.mode):
                 raise OSError("Source changed since classification.")
             digest = hash_descriptor(source_fd)
+            if decision is not None and digest != decision.sha256:
+                raise OSError(
+                    "Source no longer matches the approved homework content. Scan again."
+                )
             os.fsync(source_fd)
             if _identity_at(source_parent, source.name) != identity:
                 raise OSError("Source changed during verification.")
@@ -330,6 +397,8 @@ def _move_one(
             journal.verify()
             if cancelled():
                 raise KeyboardInterrupt
+            if decision is not None and inventory is not None:
+                verify_inventory(decision.family, config, inventory, parent=parent)
             mutation_pending = True
             try:
                 os.link(
@@ -383,6 +452,18 @@ def _move_one(
                 raise OSError(
                     "Source or destination changed after linking. Inspect both paths."
                 )
+            version = decision.version if decision is not None else None
+            if decision is not None and inventory is not None and version is not None:
+                linked_inventory = VersionInventory(
+                    directory_identity(parent),
+                    (
+                        *inventory.versions,
+                        ExistingVersion(version, destination, linked, digest),
+                    ),
+                )
+                verify_inventory(
+                    decision.family, config, linked_inventory, parent=parent
+                )
             if cancelled():
                 raise KeyboardInterrupt
             os.unlink(source.name, dir_fd=source_parent)
@@ -404,10 +485,20 @@ def _move_one(
                 raise OSError(
                     "Source path was recreated during movement. Inspect both paths."
                 )
+            if decision is not None and inventory is not None and version is not None:
+                moved_versions[decision.family] = VersionInventory(
+                    directory_identity(parent),
+                    (
+                        *inventory.versions,
+                        ExistingVersion(version, destination, final, digest),
+                    ),
+                )
         status = OperationStatus.MOVED
         explanation = (
             "Established and verified the destination before removing the source."
         )
+    except UnapprovedDestination as exc:
+        return OperationResult(entry, OperationStatus.FAILED, str(exc)), None
     except HistoryError as exc:
         status = (
             OperationStatus.UNCERTAIN if mutation_pending else OperationStatus.FAILED
@@ -452,6 +543,7 @@ def execute_plan(
 ) -> BatchResult:
     """Execute an explicitly approved plan. An uncertain outcome stops the batch."""
     results: list[OperationResult] = []
+    moved_versions: dict[HomeworkFamily, VersionInventory] = {}
     stopped = None
     try:
         if any(entry.status is ScanStatus.READY for entry in plan.entries):
@@ -467,7 +559,9 @@ def execute_plan(
                     if cancelled():
                         raise KeyboardInterrupt
                     if entry.status is ScanStatus.READY:
-                        result, stopped = _move_one(plan, entry, journal, cancelled)
+                        result, stopped = _move_one(
+                            plan, entry, journal, cancelled, moved_versions
+                        )
                     else:
                         result = OperationResult(
                             entry, OperationStatus.UNCHANGED, entry.explanation

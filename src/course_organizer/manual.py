@@ -141,6 +141,7 @@ def review_scan(
     write: Callable[[str], None],
     cancel_on_stop: bool = False,
     check_duplicates: bool = False,
+    version_homework: bool = False,
 ) -> ScanResult:
     """Review pending entries and return the updated in-memory scan."""
     entries = list(result.entries)
@@ -242,5 +243,6 @@ def review_scan(
         duplicate_config=config
         if check_duplicates or result.check_duplicates
         else None,
+        version_config=config if version_homework or result.version_homework else None,
     )
     return replace(updated, root_identity=result.root_identity)

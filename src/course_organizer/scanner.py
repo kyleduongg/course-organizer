@@ -28,6 +28,14 @@ from course_organizer.filesystem import (
     open_regular_candidate,
 )
 from course_organizer.naming import generate_destination
+from course_organizer.versioning import (
+    HomeworkFamily,
+    VersionDecision,
+    VersionSource,
+    VersionStatus,
+    homework_family,
+    plan_family,
+)
 
 
 class ScanStatus(str, Enum):
@@ -58,6 +66,8 @@ class ScanEntry:
     manual_fields: tuple[str, ...] = ()
     source_identity: FileIdentity | None = None
     duplicate_evidence: tuple[DuplicateEvidence, ...] = ()
+    destination_occupied: bool = False
+    version_decision: VersionDecision | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +83,7 @@ class ScanResult:
     summary: ScanSummary
     root_identity: tuple[int, int] | None = None
     check_duplicates: bool = False
+    version_homework: bool = False
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -221,6 +232,7 @@ def propose_destination(
     proposal = generate_destination(classification, config, resolve_symlinks=False)
     relative = proposal.relative_destination
     absolute = proposal.absolute_destination
+    issue = None
     if relative is None or absolute is None:
         status = ScanStatus.ERROR
         explanation = proposal.explanation or "Cannot generate a safe destination."
@@ -236,6 +248,7 @@ def propose_destination(
         explanation=explanation,
         relative_destination=relative if status is not ScanStatus.ERROR else None,
         absolute_destination=absolute if status is not ScanStatus.ERROR else None,
+        destination_occupied=issue is not None and issue.status is ScanStatus.COLLISION,
     )
 
 
@@ -278,6 +291,7 @@ def scan_directory(
     recursive: bool = False,
     inspect_content: bool = False,
     check_duplicates: bool = False,
+    version_homework: bool = False,
 ) -> ScanResult:
     """Build a read-only snapshot for the active quarter."""
     try:
@@ -396,6 +410,7 @@ def scan_directory(
             entries,
             files_examined,
             duplicate_config=config if check_duplicates else None,
+            version_config=config if version_homework else None,
         ),
         root_identity=(root_info.st_dev, root_info.st_ino),
     )
@@ -407,10 +422,21 @@ def finalize_scan(
     files_examined: int,
     *,
     duplicate_config: Config | None = None,
+    version_config: Config | None = None,
 ) -> ScanResult:
     """Mark shared destinations and rebuild counts for the current proposals."""
+    families = _homework_proposals(entries, version_config) if version_config else {}
+    version_sources = {source.path for group in families.values() for source in group}
     if duplicate_config is not None:
-        entries = _apply_duplicate_checks(entries, duplicate_config)
+        entries = _apply_duplicate_checks(
+            [
+                replace(entry, relative_destination=None)
+                if entry.source_path in version_sources
+                else entry
+                for entry in entries
+            ],
+            duplicate_config,
+        )
     else:
         batch_reason = "Multiple source files target this destination."
         targets = Counter(
@@ -420,7 +446,8 @@ def finalize_scan(
         )
         for index, entry in enumerate(entries):
             if (
-                entry.relative_destination is not None
+                entry.source_path not in version_sources
+                and entry.relative_destination is not None
                 and targets[str(entry.relative_destination).casefold()] > 1
             ):
                 reason = batch_reason
@@ -431,12 +458,17 @@ def finalize_scan(
                 entries[index] = replace(
                     entry, status=ScanStatus.COLLISION, explanation=reason
                 )
+    if version_config is not None:
+        entries = _apply_homework_versions(
+            root, entries, version_config, families, version_sources
+        )
     counts = Counter(entry.status for entry in entries)
     return ScanResult(
         root,
         tuple(entries),
         ScanSummary(files_examined, {status: counts[status] for status in ScanStatus}),
         check_duplicates=duplicate_config is not None,
+        version_homework=version_config is not None,
     )
 
 
@@ -561,4 +593,107 @@ def _apply_duplicate_checks(
                 duplicate_evidence=evidence,
             )
         )
+    return updated
+
+
+def _homework_proposals(
+    entries: list[ScanEntry], config: Config
+) -> dict[HomeworkFamily, list[VersionSource]]:
+    families: dict[HomeworkFamily, list[VersionSource]] = defaultdict(list)
+    for entry in entries:
+        classification = entry.classification
+        if (
+            classification is None
+            or entry.source_identity is None
+            or entry.status
+            not in {
+                ScanStatus.READY,
+                ScanStatus.COLLISION,
+                ScanStatus.DUPLICATE,
+                ScanStatus.ERROR,
+            }
+        ):
+            continue
+        proposal = generate_destination(classification, config, resolve_symlinks=False)
+        family = homework_family(classification, config, proposal)
+        if family is not None and (
+            entry.absolute_destination == family.original_destination
+            or entry.version_decision is not None
+            or entry.status is ScanStatus.ERROR
+        ):
+            families[family].append(
+                VersionSource(
+                    entry.source_path, entry.source_identity, entry.destination_occupied
+                )
+            )
+    return families
+
+
+def _apply_homework_versions(
+    root: Path,
+    entries: list[ScanEntry],
+    config: Config,
+    families: dict[HomeworkFamily, list[VersionSource]],
+    version_sources: set[Path],
+) -> list[ScanEntry]:
+    reserved = {
+        str(entry.absolute_destination).casefold()
+        for entry in entries
+        if entry.source_path not in version_sources
+        and entry.absolute_destination is not None
+    }
+    prior_errors = {
+        entry.source_path: tuple(
+            error
+            for item in entry.duplicate_evidence
+            for error in item.verification_errors
+        )
+        or (entry.explanation,)
+        for entry in entries
+        if entry.status is ScanStatus.ERROR
+    }
+    decisions = {
+        decision.source.path: decision
+        for family, sources in families.items()
+        for decision in plan_family(
+            family, sources, config, root, reserved, prior_errors
+        )
+    }
+    statuses = {
+        VersionStatus.ALLOCATED: ScanStatus.READY,
+        VersionStatus.DUPLICATE: ScanStatus.DUPLICATE,
+        VersionStatus.CONFLICT: ScanStatus.COLLISION,
+        VersionStatus.ERROR: ScanStatus.ERROR,
+    }
+    updated = []
+    for entry in entries:
+        decision = decisions.get(entry.source_path)
+        if decision is not None:
+            evidence = tuple(
+                replace(item, matching_paths=paths)
+                for item in entry.duplicate_evidence
+                if not item.verification_errors
+                and item.kind is MatchKind.SOURCE
+                and (
+                    paths := tuple(
+                        path
+                        for path in item.matching_paths
+                        if path not in version_sources
+                    )
+                )
+            )
+            entry = replace(
+                entry,
+                status=statuses[decision.status],
+                explanation=decision.explanation,
+                relative_destination=decision.destination.relative_to(
+                    config.destination
+                )
+                if decision.destination is not None
+                else None,
+                absolute_destination=decision.destination,
+                duplicate_evidence=decision.duplicate_evidence + evidence,
+                version_decision=decision,
+            )
+        updated.append(entry)
     return updated

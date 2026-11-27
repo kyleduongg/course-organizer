@@ -411,6 +411,13 @@ def scan(
         bool,
         typer.Option("--check-duplicates", help="Compare file contents using SHA-256."),
     ] = False,
+    version_homework: Annotated[
+        bool,
+        typer.Option(
+            "--version-homework",
+            help="Allocate distinct homework versions and automatically check homework duplicates.",
+        ),
+    ] = False,
     interactive: Annotated[
         bool, typer.Option("--interactive", help="Review incomplete classifications.")
     ] = False,
@@ -431,6 +438,7 @@ def scan(
             recursive=recursive,
             inspect_content=inspect_content,
             check_duplicates=check_duplicates and not interactive,
+            version_homework=version_homework and not interactive,
         )
     except ScanError as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -445,6 +453,7 @@ def scan(
             read=input,
             write=typer.echo,
             check_duplicates=check_duplicates,
+            version_homework=version_homework,
         )
 
     console = Console()
@@ -458,6 +467,7 @@ def scan(
         "Status",
     ):
         table.add_column(heading, overflow="fold")
+    version_matches: list[tuple[str, str]] = []
     for entry in result.entries:
         classification = entry.classification
         material = ""
@@ -468,8 +478,22 @@ def scan(
         status = entry.status.value
         if entry.explanation != "Classification complete.":
             status += "\n" + entry.explanation
+        evidence = entry.duplicate_evidence
+        if entry.version_decision is not None:
+            for detail in _duplicate_details(
+                entry.version_decision.duplicate_evidence,
+                result.source_directory,
+                entry.explanation,
+            ):
+                relative = entry.source_path.relative_to(result.source_directory)
+                version_matches.append((relative.as_posix(), detail))
+            evidence = tuple(
+                item
+                for item in evidence
+                if item not in entry.version_decision.duplicate_evidence
+            )
         for detail in _duplicate_details(
-            entry.duplicate_evidence, result.source_directory, entry.explanation
+            evidence, result.source_directory, entry.explanation
         ):
             status += "\n" + detail
         detection = entry.detection_source.value if entry.detection_source else ""
@@ -485,6 +509,8 @@ def scan(
         )
         table.add_row(*(Text(value) for value in values))
     console.print(table)
+    for filename, detail in version_matches:
+        typer.echo(f"{filename!r} · {detail}")
     console.print(Text(f"Destination root: {config.destination}"))
     typer.echo(f"Files examined: {result.summary.files_examined}")
     typer.echo(
@@ -536,6 +562,13 @@ def organize(
         bool,
         typer.Option("--check-duplicates", help="Compare file contents using SHA-256."),
     ] = False,
+    version_homework: Annotated[
+        bool,
+        typer.Option(
+            "--version-homework",
+            help="Allocate distinct homework versions and automatically check homework duplicates.",
+        ),
+    ] = False,
     interactive: Annotated[
         bool, typer.Option("--interactive", help="Review incomplete classifications.")
     ] = False,
@@ -561,6 +594,7 @@ def organize(
             recursive=recursive,
             inspect_content=inspect_content,
             check_duplicates=check_duplicates and not interactive,
+            version_homework=version_homework and not interactive,
         )
         if interactive:
             result = review_scan(
@@ -570,6 +604,7 @@ def organize(
                 write=typer.echo,
                 cancel_on_stop=True,
                 check_duplicates=check_duplicates,
+                version_homework=version_homework,
             )
         plan = build_plan(result, config)
         typer.echo(f"Organization plan · {plan.settings.quarter}")
@@ -594,7 +629,7 @@ def organize(
                 entry.duplicate_evidence, plan.source_directory, entry.explanation
             ):
                 typer.echo(f"  {detail}")
-        if check_duplicates:
+        if check_duplicates or version_homework:
             typer.echo(f"Duplicate: {result.summary.counts[ScanStatus.DUPLICATE]}")
         if show_pairs:
             _print_pairs(
