@@ -203,10 +203,25 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return record
 
 
+_LEGACY_CLASSIFICATION_KEYS = frozenset(
+    {
+        "original_filename",
+        "course_code",
+        "material_type",
+        "material_number",
+        "extension",
+        "complete",
+        "explanation",
+    }
+)
+_CLASSIFICATION_KEYS = _LEGACY_CLASSIFICATION_KEYS | {"lecture_part"}
+
+
 def _validate_classification(value: object) -> bool:
+    # Version 1 intents were written both before and after lecture part support.
     return (
         isinstance(value, dict)
-        and value.keys() == {field.name for field in fields(ClassificationResult)}
+        and value.keys() in (_LEGACY_CLASSIFICATION_KEYS, _CLASSIFICATION_KEYS)
         and isinstance(value["original_filename"], str)
         and isinstance(value["extension"], str)
         and value["material_type"] in tuple(MaterialType)
@@ -214,6 +229,7 @@ def _validate_classification(value: object) -> bool:
         and (value["course_code"] is None or isinstance(value["course_code"], str))
         and (value["explanation"] is None or isinstance(value["explanation"], str))
         and (value["material_number"] is None or type(value["material_number"]) is int)
+        and (value.get("lecture_part") is None or type(value["lecture_part"]) is int)
     )
 
 
@@ -293,7 +309,13 @@ def _validate_history(descriptor: int) -> tuple[HistoricalMove, ...]:
                         or record["detection_source"] not in (None, *DetectionSource)
                         or not isinstance(record["manual_fields"], list)
                         or any(
-                            field not in ("course", "material type", "material number")
+                            field
+                            not in (
+                                "course",
+                                "material type",
+                                "material number",
+                                "lecture part",
+                            )
                             for field in record["manual_fields"]
                         )
                     ):

@@ -665,15 +665,29 @@ def test_accepted_lecture_copies_and_distinct_versions(inbox, config, terminal):
     assert "Dry run. 2 Ready, 1 excluded." in result.output
 
 
-def test_content_lecture_part_reaches_the_approved_path(inbox, config, terminal):
+@pytest.mark.parametrize("dry_run", [True, pytest.param(False, marks=movement)])
+def test_content_lecture_part_reaches_the_approved_path(
+    inbox, config, terminal, dry_run
+):
     save_config(config)
     make_pdf(
         inbox / "packet (8).pdf", [f"{MODEL}\nLecture 03 | Part 2\nSlide 1\nSlide 2"]
     )
-    result = run("organize", inbox, "--smart", "--dry-run", answers="bulk\ndone\n")
+    args = ["--dry-run"] if dry_run else []
+    answers = "bulk\ndone\n" if dry_run else "edit 1\npart 2\nsave\ndone\ny\n"
+    result = run("organize", inbox, "--smart", *args, answers=answers)
     assert result.exit_code == 0, result.output
     assert "Lecture03/slides_part02.pdf" in result.output
-    assert "Dry run. 1 Ready, 0 excluded." in result.output
+    if dry_run:
+        assert "Dry run. 1 Ready, 0 excluded." in result.output
+    else:
+        assert "Moved: 1" in result.output
+        path = history_path()
+        intent = json.loads(path.read_text().splitlines()[0])
+        assert intent["classification"]["lecture_part"] == 2
+        assert "lecture part" in intent["manual_fields"]
+        (move,) = read_history(path).moves
+        assert move.destination.name == "slides_part02.pdf"
 
 
 def test_conflicting_explicit_lecture_parts_require_review(inbox, config, terminal):

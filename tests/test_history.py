@@ -3,15 +3,26 @@
 import errno
 import hashlib
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from course_organizer import organizer
+from course_organizer.cli import app
 from course_organizer.config import Config, save_config
-from course_organizer.history import Journal, history_path, open_journal
+from course_organizer.filesystem import FileIdentity
+from course_organizer.history import (
+    HistoryError,
+    Journal,
+    history_path,
+    open_journal,
+    read_history,
+)
 from course_organizer.organizer import OperationStatus, build_plan, execute_plan
 from course_organizer.scanner import ScanStatus, scan_directory
+from course_organizer.undo import UndoStatus, build_undo_plan, execute_undo
 
 pytestmark = pytest.mark.skipif(
     not organizer.MOVEMENT_SUPPORTED, reason="requires descriptor-relative movement"
@@ -183,3 +194,154 @@ def test_interrupted_intent_write_is_never_retried(workspace, monkeypatch):
     assert not config.destination.exists()
     records = history_path().read_text().splitlines()
     assert len(records) == 1 and json.loads(records[0])["status"] == "intended"
+
+
+@pytest.fixture(params=["pre-smart", "pre-lecture-part"])
+def historical_journal(workspace, request):
+    root, config = workspace
+    source = root / "DSC190 hw6.txt"
+    destination = (
+        config.destination / "fall2026/DSC190/Homework/Homework06/homework.txt"
+    )
+    destination.parent.mkdir(parents=True)
+    data = b"Original synthetic homework"
+    destination.write_bytes(data)
+    identity = asdict(FileIdentity.from_stat(destination.stat()))
+    # The v1 writer in b10f7a4 and 95f5ce3 serialized these seven fields.
+    classification = {
+        "original_filename": source.name,
+        "course_code": "DSC190",
+        "material_type": "Homework and assignments",
+        "material_number": 6,
+        "extension": ".txt",
+        "complete": True,
+        "explanation": None,
+    }
+    common = {
+        "version": 1,
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "batch_id": "1" * 32,
+        "operation_id": "2" * 32,
+    }
+    intent = {
+        **common,
+        "status": "intended",
+        "quarter": "fall2026",
+        "source_directory": str(root),
+        "destination_root": str(config.destination),
+        "source": str(source),
+        "destination": str(destination),
+        "classification": classification,
+        "original_classification": classification.copy(),
+        "detection_source": "Filename",
+        "manual_fields": [],
+        "identity": identity,
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    outcome = {**common, "status": "moved", "explanation": "Moved."}
+    events = [intent, outcome]
+    if request.param == "pre-lecture-part":
+        # fb84514 introduced v2 undo intents and outcomes with these fields.
+        undo_intent = {
+            **common,
+            "version": 2,
+            "batch_id": "3" * 32,
+            "operation_id": "4" * 32,
+            "original_batch_id": common["batch_id"],
+            "original_operation_id": common["operation_id"],
+            "source": str(source),
+            "destination": str(destination),
+            "identity": identity,
+            "sha256": intent["sha256"],
+            "status": "undo_intended",
+        }
+        events.extend(
+            [
+                undo_intent,
+                {**undo_intent, "status": "undo_failed", "explanation": "Failed."},
+            ]
+        )
+    path = history_path()
+    path.write_text("".join(json.dumps(event) + "\n" for event in events))
+    path.chmod(0o600)
+    return source, destination, data, intent["batch_id"], request.param
+
+
+def test_read_append_and_undo_with_historical_journal(
+    workspace, historical_journal, monkeypatch
+):
+    root, _ = workspace
+    source, destination, data, batch_id, era = historical_journal
+    path = history_path()
+    original = path.read_bytes()
+    runner = CliRunner()
+    for args in (["history"], ["undo", "--dry-run"]):
+        output = runner.invoke(app, args)
+        assert output.exit_code == 0, output.output
+    (old_move,) = read_history(path).moves
+    assert old_move.undo_status == ("failed" if era == "pre-lecture-part" else "none")
+    assert path.read_bytes() == original
+
+    revision = root / "revision.txt"
+    revised_data = b"DSC190\nHomework 6\nDue: Friday\nProblem 1 Explain the results.\nProblem 2 Compare the examples."
+    revision.write_bytes(revised_data)
+    monkeypatch.setattr("course_organizer.cli._approval_terminal", lambda: True)
+    result = runner.invoke(
+        app, ["organize", str(root), "--smart"], input="bulk\ndone\ny\n"
+    )
+    assert result.exit_code == 0 and "Moved: 1" in result.output, result.output
+    assert path.read_bytes().startswith(original)
+    historical, current = read_history(path).moves
+    assert historical == old_move
+    assert current.destination == destination.with_name("homework_v2.txt")
+    assert current.destination.read_bytes() == revised_data
+    assert not revision.exists()
+    assert destination.read_bytes() == data
+    for target_batch, restored_path, payload in (
+        (current.batch_id, revision, revised_data),
+        (batch_id, source, data),
+    ):
+        undo = execute_undo(build_undo_plan(target_batch))
+        assert not undo.stopped
+        assert [item.status for item in undo.operations] == [UndoStatus.RESTORED]
+        assert restored_path.read_bytes() == payload
+    assert all(move.undo_status == "restored" for move in read_history(path).moves)
+    assert not current.destination.exists()
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing-field", "extra-field", "bad-part", "version"]
+)
+def test_invalid_historical_records_block_reads_and_moves(
+    workspace, historical_journal, fault
+):
+    root, config = workspace
+    _, destination, data, _, _ = historical_journal
+    path = history_path()
+    first, *rest = path.read_text().splitlines(keepends=True)
+    record = json.loads(first)
+    if fault == "missing-field":
+        del record["original_classification"]["material_number"]
+    elif fault == "extra-field":
+        record["classification"]["unknown_field"] = None
+    elif fault == "bad-part":
+        record["classification"]["lecture_part"] = True
+    else:
+        record["version"] = 3
+    malformed = json.dumps(record) + "\n" + "".join(rest)
+    path.write_text(malformed)
+    with pytest.raises(HistoryError, match="Malformed or unsupported.*line 1"):
+        read_history(path)
+
+    source = root / "DSC190 lecture 1.txt"
+    source.write_bytes(b"Lecture content to preserve")
+    plan = build_plan(scan_directory(root, config), config)
+    (ready,) = [entry for entry in plan.entries if entry.status is ScanStatus.READY]
+    result = execute_plan(plan)
+    assert result.stopped == "Malformed or unsupported operation history at line 1."
+    assert result.counts()[OperationStatus.MOVED] == 0
+    assert source.read_bytes() == b"Lecture content to preserve"
+    assert not ready.absolute_destination.exists()
+    assert destination.read_bytes() == data
+    assert path.read_text() == malformed
