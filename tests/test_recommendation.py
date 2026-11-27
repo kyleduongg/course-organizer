@@ -16,6 +16,7 @@ from course_organizer.classifier import MaterialType as Kind
 from course_organizer.cli import app
 from course_organizer.config import Config, save_config
 from course_organizer.content import MAX_DOCUMENT_BYTES, ExtractionStatus
+from course_organizer.material_prediction import MaterialPredictionStatus
 from course_organizer.profiles import (
     MAX_COURSES_PER_BUILD,
     ProfileLimitation,
@@ -38,6 +39,10 @@ from course_organizer.similarity import PredictionStatus
 MODEL = "NEXA281"
 FUNGI = "LOMI394"
 QUARTER = "winter2097"
+PRACTICE_FILENAME = "DSC140A_e2_practice_problems.pdf"
+PRACTICE_TASKS = (
+    "Time limit: 50 minutes\nProblem 1 Compare estimates.\nProblem 2 Derive variance."
+)
 MODELING = (
     (
         "Statistical learning estimates regression coefficients from training observations. "
@@ -724,7 +729,7 @@ def test_generic_book_publication_and_front_matter(tmp_path, config):
     assert result.recommended_material_type is Kind.TEXTBOOK
 
 
-def test_legacy_only_number_is_preserved_but_can_conflict(tmp_path, config):
+def test_abbreviated_exam_number_is_preserved_but_can_conflict(tmp_path, config):
     source = write(tmp_path / f"{MODEL} practice e2.txt", "No academic heading")
     assert recommend_file(source, config).recommended_material_number == 2
     source.write_text("Practice Exam 3", encoding="utf-8")
@@ -771,13 +776,106 @@ def test_book_like_title_and_single_chapter_are_insufficient(tmp_path, config):
     assert result.status is Status.PARTIAL
 
 
-def test_legacy_only_numbered_type_conflicts_with_document_title(tmp_path, config):
+def test_abbreviated_practice_exam_conflicts_with_document_title(tmp_path, config):
     source = write(tmp_path / f"{MODEL} practice e2.txt", "Homework 3")
     result = recommend_file(source, config)
     assert result.status is Status.CONFLICTING_EVIDENCE
     assert result.recommended_material_type is None
     assert result.recommended_material_number is None
     assert result.conflicts[0].field is Field.MATERIAL_TYPE
+
+
+@pytest.mark.parametrize(
+    ("body", "metadata", "expected_status", "rivals"),
+    [
+        (
+            PRACTICE_TASKS,
+            {"/Title": "Homework"},
+            MaterialPredictionStatus.AMBIGUOUS,
+            {Kind.EXAM: 5, Kind.HOMEWORK: 4},
+        ),
+        ("Distribution of estimates", {}, MaterialPredictionStatus.RECOMMENDED, {}),
+    ],
+)
+def test_reliable_practice_filename_survives_inconclusive_pdf(
+    tmp_path, body, metadata, expected_status, rivals
+):
+    config = Config(QUARTER, tmp_path / "organized", courses=["DSC140A"])
+    source = make_pdf(tmp_path / PRACTICE_FILENAME, [body], metadata=metadata)
+
+    result = recommend_file(source, config)
+
+    assert result.material_prediction.extraction.status is ExtractionStatus.SUCCESS
+    assert result.material_prediction.status is expected_status
+    assert {
+        item.material_type: item.score
+        for item in result.material_prediction.candidates
+        if item.material_type is not Kind.PRACTICE_EXAM
+    } == rivals
+    assert result.original_classification.material_type is Kind.PRACTICE_EXAM
+    assert result.original_classification.material_number == 2
+    assert result.status is Status.COMPLETE
+    assert result.recommended_material_type is Kind.PRACTICE_EXAM
+    assert result.recommended_material_number == 2
+    assert result.proposed_relative_destination == Path(
+        QUARTER, "DSC140A", "Exams", "Exam02", "practice.pdf"
+    )
+    assert not result.conflicts
+
+
+def test_compact_practice_filename_survives_weak_pdf_signals(tmp_path):
+    config = Config(QUARTER, tmp_path / "organized", courses=[MODEL])
+    source = make_pdf(
+        tmp_path / f"{MODEL}_practiceproblemse03.pdf",
+        [PRACTICE_TASKS],
+        metadata={"/Title": "Homework"},
+    )
+    result = recommend_file(source, config)
+    assert result.original_classification.material_type is Kind.UNKNOWN
+    assert result.status is Status.COMPLETE
+    assert result.recommended_material_type is Kind.PRACTICE_EXAM
+    assert result.recommended_material_number == 3
+
+
+@pytest.mark.parametrize("title", ["Exam 2", "Exam 2 Solutions", "Homework 2"])
+def test_strong_pdf_title_conflicts_with_explicit_practice_filename(tmp_path, title):
+    config = Config(QUARTER, tmp_path / "organized", courses=["DSC140A"])
+    source = make_pdf(tmp_path / PRACTICE_FILENAME, [title, PRACTICE_TASKS])
+    result = recommend_file(source, config)
+    assert result.status is Status.CONFLICTING_EVIDENCE
+    assert result.conflicts[0].field is Field.MATERIAL_TYPE
+    assert result.proposed_classification is None
+
+
+@pytest.mark.parametrize(
+    "stem",
+    [
+        "e2",
+        "practice_problems",
+        "e2_e3_practice_problems",
+        "e2_practice_problems_homework3",
+        "lecture_4.2",
+    ],
+)
+def test_subthreshold_pdf_signals_cannot_resolve_ambiguous_filename(tmp_path, stem):
+    config = Config(QUARTER, tmp_path / "organized", courses=["DSC140A"])
+    source = make_pdf(
+        tmp_path / f"DSC140A_{stem}.pdf",
+        [PRACTICE_TASKS],
+        metadata={"/Title": "Homework"},
+    )
+    result = recommend_file(source, config)
+    assert result.status in {Status.PARTIAL, Status.CONFLICTING_EVIDENCE}
+    assert result.proposed_classification is None
+
+
+def test_strong_pdf_title_corrects_generic_download_label(tmp_path, config):
+    source = make_pdf(tmp_path / f"{MODEL} homework (17).pdf", ["Midterm II"])
+    result = recommend_file(source, config)
+    assert result.original_classification.material_type is Kind.HOMEWORK
+    assert result.status is Status.COMPLETE
+    assert result.recommended_material_type is Kind.EXAM
+    assert result.recommended_material_number == 2
 
 
 def test_incidental_opening_sentence_is_not_an_authoritative_heading(tmp_path, config):

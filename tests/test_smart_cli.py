@@ -9,12 +9,22 @@ from unittest.mock import Mock
 
 import pytest
 from test_content import make_pdf
-from test_recommendation import BOOK, FUNGI, MODEL, QUARTER, config, corpus, write
+from test_recommendation import (
+    BOOK,
+    FUNGI,
+    MODEL,
+    PRACTICE_FILENAME,
+    PRACTICE_TASKS,
+    QUARTER,
+    config,
+    corpus,
+    write,
+)
 from typer.testing import CliRunner
 
 from course_organizer import recommendation, smart
 from course_organizer.cli import app
-from course_organizer.config import save_config
+from course_organizer.config import Config, save_config
 from course_organizer.history import history_path, read_history
 from course_organizer.organizer import MOVEMENT_SUPPORTED
 
@@ -196,6 +206,55 @@ def test_bulk_textbook_to_history_undo_and_exact_restoration(
     assert {source: source.read_bytes() for source in sources} == source_bytes
     assert all(not move.destination.exists() for move in moves)
     assert isolated_config.read_bytes() == settings
+
+
+@movement
+def test_bulk_practice_exam_review_version_and_history(inbox, tmp_path, terminal):
+    config = Config(QUARTER, tmp_path / "organized", courses=["DSC140A"])
+    save_config(config)
+    source = make_pdf(
+        inbox / PRACTICE_FILENAME, [PRACTICE_TASKS], metadata={"/Title": "Homework"}
+    )
+    folder = config.destination / QUARTER / "DSC140A" / "Exams" / "Exam02"
+    folder.mkdir(parents=True)
+    existing = make_pdf(folder / "practice.pdf", ["Earlier synthetic revision"])
+    version = folder / "practice_v2.pdf"
+    before = snapshot(tmp_path)
+
+    preview = run("organize", inbox, "--smart", "--dry-run", answers="bulk\ndone\n")
+    assert preview.exit_code == 0, preview.output
+    assert "#1 · accepted" in preview.output
+    assert "practice_v2.pdf" in preview.output
+    assert "Dry run. 1 Ready, 0 excluded." in preview.output
+    assert "Move these" not in preview.output
+    assert snapshot(tmp_path) == before
+
+    declined = run("organize", inbox, "--smart", answers="bulk\ndone\nn\n")
+    assert declined.exit_code == 0, declined.output
+    assert "Move these 1 Ready files?" in declined.output
+    assert snapshot(tmp_path) == before
+
+    moved = run("organize", inbox, "--smart", answers="bulk\ndone\ny\n")
+    assert moved.exit_code == 0, moved.output
+    assert moved.output.index("#1 · accepted") < moved.output.index(
+        "Move these 1 Ready files?"
+    )
+    assert "Moved: 1" in moved.output
+    assert not source.exists()
+    assert version.read_bytes() == before[source.relative_to(tmp_path)]
+    assert existing.read_bytes() == before[existing.relative_to(tmp_path)]
+    (move,) = read_history(history_path()).moves
+    assert (move.source, move.destination, move.status) == (source, version, "moved")
+
+    undo = run("undo", "--dry-run")
+    assert undo.exit_code == 0, undo.output
+    assert "1 Ready | 0 excluded" in undo.output
+    assert version.exists()
+    restored = run("undo", answers="y\n")
+    assert restored.exit_code == 0, restored.output
+    assert "Restored: 1" in restored.output
+    assert not version.exists()
+    assert source.read_bytes() == before[source.relative_to(tmp_path)]
 
 
 def test_dry_run_preserves_tree_with_manual_fallback_and_skip(

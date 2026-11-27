@@ -5,8 +5,9 @@ and PDF metadata have equal precedence. A disagreement leaves the course open.
 Similarity runs only in the absence of explicit evidence and keeps its own gates.
 For material, the weighted predictor takes precedence over the original filename
 heuristics. The latter can supply a type on weak or absent evidence when all
-observed material labels agree with it. The original number contributes only
-when its type agrees with the selected type, and disagreements remain open.
+observed labels agree. An explicit filename type and number can also survive
+a narrow margin caused by subthreshold document evidence. Number disagreements
+remain open.
 
 The candidate byte limit applies before hashing or parsing. Each supported PDF
 can be parsed twice (bounded extraction and legacy three-page inspection).
@@ -50,6 +51,7 @@ from course_organizer.filesystem import (
 )
 from course_organizer.hashing import hash_descriptor, regular_identity
 from course_organizer.material_prediction import (
+    MIN_SCORE,
     EvidenceSource,
     MaterialPrediction,
     MaterialPredictionStatus,
@@ -327,6 +329,34 @@ def _select_material(
 ) -> tuple[MaterialType | None, tuple[int, ...], str]:
     kind = prediction.material_type
     explanation = prediction.explanation
+    if (
+        prediction.status is MaterialPredictionStatus.AMBIGUOUS
+        and not prediction.conflicts
+        and not prediction.filename_number_ambiguous
+    ):
+        leader, *rivals = prediction.candidates
+        if (
+            leader.material_type in NUMBER_REQUIRED_TYPES
+            and original.material_type in {leader.material_type, MaterialType.UNKNOWN}
+            and any(
+                item.source is EvidenceSource.FILENAME
+                and item.material_type is leader.material_type
+                for item in prediction.number_evidence
+            )
+            and all(
+                rival.score < MIN_SCORE
+                and all(
+                    evidence.source is not EvidenceSource.FILENAME
+                    for evidence in rival.evidence
+                )
+                for rival in rivals
+            )
+        ):
+            kind = leader.material_type
+            explanation += (
+                " Used the explicit filename material type and number. "
+                "Competing document evidence is below the minimum score."
+            )
     if (
         kind is None
         and prediction.status

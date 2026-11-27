@@ -156,8 +156,16 @@ _ALIASES.update(
     dict.fromkeys(("review", "prep", "preparation", "revision", "study"), "prep")
 )
 _SUFFIXES = frozenset(("merged", "combined", "copy", "draft", "revised", "version"))
-_WORDS = sorted(_ALIASES.keys() | _SUFFIXES, key=lambda word: (-len(word), word))
-_COMPACT = re.compile("|".join(_WORDS) + r"|[0-9]+")
+_FILENAME_QUALIFIERS = {
+    "prac": "practice",
+    "practiceproblem": "practice",
+    "practiceproblems": "practice",
+}
+_WORDS = sorted(
+    _ALIASES.keys() | _SUFFIXES | _FILENAME_QUALIFIERS.keys(),
+    key=lambda word: (-len(word), word),
+)
+_COMPACT = re.compile("|".join(_WORDS) + r"|e(?=[0-9])|[0-9]+")
 _COURSE_PREFIX = re.compile(r"[a-z]{2,8}[0-9]{2,4}[a-z]?")
 _DATE = re.compile(
     r"(?<![0-9])(?:[0-9]{4}[ ._/-][0-9]{1,2}[ ._/-][0-9]{1,2}|"
@@ -262,11 +270,22 @@ def _filename_tokens(stem: str) -> tuple[str, ...]:
                 for end in (prefix.end(), prefix.end() - 1):
                     if _COURSE_PREFIX.fullmatch(word[:end]):
                         parts = _compact_tokens(word[end:])
-                        if parts and parts[0] in _ALIASES:
+                        if parts and (
+                            parts[0] in _ALIASES
+                            or parts[0] in _FILENAME_QUALIFIERS
+                            or parts[0] == "e"
+                        ):
                             break
                         parts = []
         # Preserve unknown tokens as number boundaries.
         tokens.extend(parts if parts else [word])
+    tokens = [_FILENAME_QUALIFIERS.get(token, token) for token in tokens]
+    # An abbreviated exam marker needs a practice or answer-key qualifier.
+    # Otherwise a token such as e2 can be a course-specific identifier.
+    if any(_ALIASES.get(token) in {"practice", "solutions"} for token in tokens):
+        for index, (marker, following) in enumerate(itertools.pairwise(tokens)):
+            if marker == "e" and re.fullmatch(r"[0-9]{1,3}", following):
+                tokens[index] = "exam"
     return _number_tokens(tuple(tokens))
 
 
@@ -946,7 +965,17 @@ def predict_material(
         )
     _add_labels(filename_labels, EvidenceSource.FILENAME, evidence, numbers)
     filename_types = {label.material_type for label in filename_labels}
+    numbered_filename_types = {
+        label.material_type for label in filename_labels if label.number is not None
+    }
     document_claims = (document_types or heading_types) | numbered_document_types
+    if len(numbered_filename_types) > 1:
+        conflicts.append(
+            MaterialConflict(
+                "The filename identifies different numbered material types.",
+                tuple(sorted(numbered_filename_types, key=lambda kind: kind.name)),
+            )
+        )
     if len(numbered_document_types) > 1:
         conflicts.append(
             MaterialConflict(
