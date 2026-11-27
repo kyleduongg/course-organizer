@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A student-built command-line tool for organizing course downloads by quarter, course, and material type.">
+  <title>Course Organizer · DSC190 Tools</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="wrap nav" aria-label="Main navigation">
+      <a class="brand" href="#top">Course Organizer</a>
+      <div class="nav-links">
+        <a href="#file-organization-example">File Organization Example</a>
+        <a href="#installation">Installation</a>
+        <a href="#getting-started">Getting Started</a>
+        <a href="#source-code">Source Code</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="wrap" id="main" tabindex="-1">
+    <section class="intro" aria-labelledby="project-title">
+      <p class="course-label">DSC190 Tools final project</p>
+      <h1 id="project-title">Course Organizer</h1>
+      <p class="lead">A command-line tool that sorts course downloads into folders by quarter, course, and material type. It lets you review where each file will go before moving it.</p>
+      <a class="quick-link" href="#getting-started">Getting Started</a>
+    </section>
+
+    <section id="purpose">
+      <h2>Purpose</h2>
+      <p>Throughout an academic quarter, students download numerous lecture slides, homework assignments, practice exams, and other course materials. These files often have inconsistent naming conventions, multiple revisions, and duplicate copies, making it difficult to maintain an organized directory of academic materials.</p>
+      <p>As a data science student, I frequently encounter this problem when managing materials across multiple courses. Manually identifying, renaming, and moving each file becomes a repetitive task, especially as more materials accumulate throughout the quarter.</p>
+      <p>Course Organizer was developed to streamline this process by automatically identifying academic materials and recommending standardized destinations based on their course, material type, and academic quarter. The tool also supports multiple academic quarters, allowing students to reuse the same organizational system throughout their education.</p>
+    </section>
+
+    <section id="classification-and-organization">
+      <h2>Classification and Organization</h2>
+      <p>Course Organizer combines filename recognition and document content analysis to identify academic materials. It can recognize course codes, material categories, lecture numbers, assignment numbers, and lecture parts.</p>
+      <p>When filenames do not provide enough information, smart mode analyzes document contents and compares them with previously organized course materials using TF-IDF and cosine similarity. Files that cannot be confidently classified are presented for manual review.</p>
+      <p>The tool also detects identical files using SHA-256 hashing and assigns versioned filenames to distinct revisions. Users review the recommended destinations before authorizing any file movements, helping prevent incorrect organization and accidental overwriting.</p>
+    </section>
+
+    <section id="file-organization-example">
+      <h2>File Organization Example</h2>
+      <p>The example shows how lecture and homework revisions are grouped by material and distinguished by version suffixes.</p>
+      <div class="trees">
+        <figure class="tree">
+          <figcaption id="tree-before">Before</figcaption>
+          <pre tabindex="0" aria-labelledby="tree-before"><code>Downloads/
+├── EXM101 lecture 03 part 1.pdf
+├── EXM101 lecture 03 part 1 revised.pdf
+├── EXM101 homework 02.pdf
+└── EXM101 homework 02 revised.pdf</code></pre>
+        </figure>
+        <figure class="tree">
+          <figcaption id="tree-after">After</figcaption>
+          <pre tabindex="0" aria-labelledby="tree-after"><code>Academic/
+└── fall2026/
+    └── EXM101/
+        ├── Lectures/
+        │   └── Lecture03/
+        │       ├── slides_part01.pdf
+        │       └── slides_part01_v2.pdf
+        └── Homework/
+            └── Homework02/
+                ├── homework.pdf
+                └── homework_v2.pdf</code></pre>
+        </figure>
+      </div>
+    </section>
+
+    <section id="installation">
+      <h2>Installation</h2>
+      <p>Installation requires Python 3.11 or newer, Git, and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>. Run the following command from a uv-managed Python project. Replace <code>OWNER</code> with the GitHub repository owner once the public repository is established.</p>
+      <pre tabindex="0" aria-label="Install inside a uv project"><code>uv add "git+https://github.com/OWNER/course-organizer.git"</code></pre>
+      <p>To install it as a standalone command, use the command below and omit <code>uv run</code> from the walkthrough.</p>
+      <pre tabindex="0" aria-label="Install as a standalone tool"><code>uv tool install "git+https://github.com/OWNER/course-organizer.git"</code></pre>
+    </section>
+
+    <section id="getting-started">
+      <h2>Getting Started</h2>
+      <p>Run the examples in an interactive terminal after installation. In a test directory, create <code>lecture03.txt</code> with the heading <code>EXM101 Lecture 03</code> and <code>notes.txt</code> containing “Bring a pencil.” Use that directory in place of <code>~/Downloads</code> in the commands below.</p>
+      <ol class="steps">
+        <li>
+          <h3>Quarter Setup and Course Registration</h3>
+          <p>Choose a destination on the same filesystem as your downloads. Register the course codes the organizer should look for this quarter.</p>
+          <pre tabindex="0" aria-label="Quarter setup commands"><code>uv run course-organizer init --quarter fall2026 --destination ~/Academic
+uv run course-organizer course add EXM101
+uv run course-organizer course add EXM202</code></pre>
+        </li>
+        <li>
+          <h3>Download Classification Preview</h3>
+          <p>The standard scan identifies the lecture number from the filename. The smart scan also reads the heading to recommend EXM101 and leaves the course and material type unresolved for <code>notes.txt</code>. Both scans leave the source files in place.</p>
+          <pre tabindex="0" aria-label="Scan commands"><code>uv run course-organizer scan ~/Downloads
+uv run course-organizer scan ~/Downloads --smart</code></pre>
+        </li>
+        <li>
+          <h3>Recommendation Review and Dry Run</h3>
+          <p>Type <code>bulk</code> to accept complete recommendations without conflicts. Use <code>inspect N</code> to review the evidence or <code>edit N</code> to set the classification, where <code>N</code> is the row number. Here, <code>skip unresolved</code> leaves <code>notes.txt</code> in place. Enter <code>done</code> to display the plan.</p>
+          <figure>
+            <figcaption id="dry-run">Dry run with the plan omitted</figcaption>
+            <pre tabindex="0" aria-labelledby="dry-run"><code>$ uv run course-organizer organize ~/Downloads --smart --dry-run
+Review [Enter to finish] bulk
+#1 · accepted
+Review [Enter to finish] skip unresolved
+Unresolved recommendations skipped.
+Review [Enter to finish] done
+…
+Dry run. 1 Ready, 1 excluded. No files modified.</code></pre>
+          </figure>
+        </li>
+        <li>
+          <h3>Destination Review and Move Confirmation</h3>
+          <p>Run the same command without <code>--dry-run</code> and repeat the review. The Ready entry shows the proposed destination. Type <code>y</code> at the separate move prompt only after checking that path.</p>
+          <figure>
+            <figcaption id="move">Move confirmation with paths shortened</figcaption>
+            <pre class="reflow" tabindex="0" aria-labelledby="move"><code>$ uv run course-organizer organize ~/Downloads --smart
+…
+Ready · Accepted recommendation: '~/Downloads/lecture03.txt' -&gt; '~/Academic/fall2026/EXM101/Lectures/Lecture03/slides.txt'
+Move these 1 Ready files? [y/N] y
+…
+Moved: 1 | Unchanged: 1 | Failed: 0 | Uncertain: 0</code></pre>
+          </figure>
+        </li>
+      </ol>
+    </section>
+
+    <section id="managing-coursework">
+      <h2>Managing Coursework</h2>
+      <h3>Operation History and Undo</h3>
+      <p><code>history</code> lists recorded batches. An undo preview identifies files eligible for restoration to their original paths. By default, undo selects the newest batch with moves still to restore. Run <code>undo</code> without <code>--dry-run</code> to confirm a restore.</p>
+      <pre tabindex="0" aria-label="History and undo preview"><code>$ uv run course-organizer history
+…
+Moved: 1 | Failed: 0 | Uncertain: 0 | Pending: 0 | Restored: 0 | Potentially eligible: 1
+
+$ uv run course-organizer undo --dry-run
+…
+1 Ready | 0 excluded
+Dry run. No files modified.</code></pre>
+      <h3>Academic Quarter Management</h3>
+      <p>A new quarter becomes active immediately and starts with an empty course list. Register courses for the active quarter, list saved quarters, or switch to an earlier quarter.</p>
+      <pre tabindex="0" aria-label="Quarter management commands"><code>uv run course-organizer quarter new winter2027
+uv run course-organizer course add EXM203
+uv run course-organizer quarter list
+uv run course-organizer quarter set fall2026</code></pre>
+    </section>
+
+    <section id="system-requirements-and-limitations">
+      <h2>System Requirements and Limitations</h2>
+      <ul>
+        <li>Files with ambiguous classifications may require manual review, especially when few course materials have been organized or courses use similar terminology.</li>
+        <li>Smart mode samples PDFs, plain text, and Markdown locally. It skips content extraction for oversized inputs and has no OCR for scanned pages. Other supported formats rely on filenames and manual review.</li>
+        <li>Moves and undo were verified on Linux. They require source and destination paths on the same filesystem with hard-link support and compatible file operations and locking. Symlinked paths are rejected, and native Windows lacks the operations needed for moves and undo.</li>
+        <li>Undo can be blocked if the moved file has changed, its original path is occupied, or its original parent directory is missing.</li>
+      </ul>
+    </section>
+
+    <section id="source-code">
+      <h2>Source Code</h2>
+      <p><a class="quick-link" href="https://github.com/OWNER/course-organizer">View Course Organizer on GitHub</a></p>
+      <p class="repo-note">The link uses <code>OWNER</code> until the public repository is established.</p>
+    </section>
+  </main>
+</body>
+</html>
