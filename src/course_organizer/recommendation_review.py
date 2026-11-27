@@ -36,6 +36,7 @@ from course_organizer.recommendation import (
 from course_organizer.recommendation import (
     RecommendationStatus as Status,
 )
+from course_organizer.terminal import safe_terminal_text
 
 
 class ReviewStatus(StrEnum):
@@ -54,6 +55,7 @@ class AcceptedClassification:
     source_identity: FileIdentity
     classification: ClassificationResult
     corrections: ManualDecision
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -76,10 +78,6 @@ _EDITABLE = frozenset({Status.COMPLETE, Status.PARTIAL, Status.CONFLICTING_EVIDE
 _EVIDENCE_LIMIT = 5
 
 
-def _safe(value: str) -> str:
-    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in value)
-
-
 def _brief(value: str) -> str:
     return value if len(value) <= 160 else value[:157] + "..."
 
@@ -96,6 +94,8 @@ def _issues(result: RecommendationResult) -> str:
         f"{conflict.field.value}: {_brief(', '.join(map(str, conflict.values)))}"
         for conflict in result.conflicts[:_EVIDENCE_LIMIT]
     ]
+    if result.profile_build_limited:
+        parts.append("Course similarity skipped: batch profile build limit reached.")
     if result.unresolved_fields:
         parts.append(
             "Open: " + ", ".join(field.value for field in result.unresolved_fields)
@@ -117,18 +117,13 @@ def _snapshot_issue(result: RecommendationResult) -> str | None:
     return "Candidate snapshot unavailable. Run fresh analysis."
 
 
-def _summary(results: Sequence[RecommendationResult], console: Console) -> None:
+def show_recommendation_summary(
+    results: Sequence[RecommendationResult], console: Console
+) -> None:
     table = Table(title="Classification recommendations")
-    for heading in (
-        "#",
-        "Filename",
-        "Original",
-        "Recommended",
-        "Provisional destination",
-        "Evidence sources",
-        "Status",
-    ):
-        table.add_column(heading, overflow="fold")
+    table.add_column("#", justify="right")
+    table.add_column("File", overflow="fold", max_width=32)
+    table.add_column("Recommendation", overflow="fold")
     for index, result in enumerate(results, 1):
         original = result.original_classification
         course = result.recommended_course
@@ -160,25 +155,32 @@ def _summary(results: Sequence[RecommendationResult], console: Console) -> None:
             corrections.append("number")
         issues = " | ".join(filter(None, (_issues(result), _snapshot_issue(result))))
         target = result.proposed_relative_destination
-        values = (
-            str(index),
-            original.original_filename,
-            _label(
+        status = result.status.value.replace("_", " ")
+        if corrections:
+            status += " | Changes original " + ", ".join(corrections)
+        if issues:
+            status += " | " + issues
+        lines = [
+            "Original: "
+            + _label(
                 original.course_code, original.material_type, original.material_number
             ),
-            _label(course, kind, number),
-            str(target) if target else "—",
-            ", ".join(sorted(sources)) or "—",
-            result.status.value.replace("_", " ")
-            + (" | Changes original " + ", ".join(corrections) if corrections else "")
-            + (" | " + issues if issues else ""),
+            "Recommended: " + _label(course, kind, number),
+        ]
+        if target is not None:
+            lines.append(f"Provisional destination: {target}")
+        if sources:
+            lines.append("Evidence: " + ", ".join(sorted(sources)))
+        lines.append(status)
+        table.add_row(
+            str(index),
+            Text(safe_terminal_text(original.original_filename)),
+            Text("\n".join(map(safe_terminal_text, lines))),
         )
-        table.add_row(*(Text(_safe(value)) for value in values))
     console.print(table)
 
 
 def _inspect(result: RecommendationResult, write: Callable[[str], None]) -> None:
-    write(result.original_classification.original_filename)
     write(_issues(result) or "No reported conflicts or open fields.")
     for item in result.explicit_courses[:_EVIDENCE_LIMIT]:
         write(f"{item.source.value}: {', '.join(item.courses)}")
@@ -217,6 +219,32 @@ def _inspect(result: RecommendationResult, write: Callable[[str], None]) -> None
         )
     for explanation in result.explanations[:_EVIDENCE_LIMIT]:
         write(_brief(explanation))
+
+
+def show_recommendation(result: RecommendationResult, console: Console) -> None:
+    """Print a provisional classification and bounded evidence for one file."""
+
+    def write(message: str) -> None:
+        console.print(Text(safe_terminal_text(message)), soft_wrap=True)
+
+    original = result.original_classification
+    write(f"File: {original.original_filename}")
+    write(
+        f"Original classification: {_label(original.course_code, original.material_type, original.material_number)}"
+    )
+    write(f"Recommended course: {result.recommended_course or 'Unresolved'}")
+    kind = result.recommended_material_type
+    write(f"Recommended material type: {kind.value if kind else 'Unresolved'}")
+    number = result.recommended_material_number
+    if number is not None or (kind and _uses_number(kind)):
+        write(
+            f"Recommended material number: {number if number is not None else 'None'}"
+        )
+    write(
+        f"Provisional standardized destination: {result.proposed_absolute_destination or 'Unavailable'}"
+    )
+    write(f"Recommendation status: {result.status.value.replace('_', ' ')}")
+    _inspect(result, write)
 
 
 def _uses_number(kind: MaterialType) -> bool:
@@ -284,7 +312,9 @@ def _record(
         status=ReviewStatus.EDITED
         if corrections != ManualDecision()
         else ReviewStatus.ACCEPTED,
-        accepted=AcceptedClassification(path, snapshot, classification, corrections),
+        accepted=AcceptedClassification(
+            path, snapshot, classification, corrections, digest
+        ),
     )
 
 
@@ -404,7 +434,7 @@ def review_recommendations(
     ]
 
     def write(message: str) -> None:
-        console.print(Text(_safe(message)))
+        console.print(Text(safe_terminal_text(message)))
 
     def ask(prompt: str) -> str:
         answer = read(prompt).strip().lower()
@@ -433,7 +463,7 @@ def review_recommendations(
     if not results:
         return ReviewResult(())
     try:
-        _summary(results, console)
+        show_recommendation_summary(results, console)
         if interactive is None:
             interactive = sys.stdin.isatty()
         if not interactive:
@@ -479,6 +509,7 @@ def review_recommendations(
             result = results[index]
             decision = decisions[index]
             if command == "inspect":
+                write(result.original_classification.original_filename)
                 _inspect(result, write)
                 write(decision.explanation or decision.status.value)
             elif not pending(index):

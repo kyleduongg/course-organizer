@@ -359,6 +359,13 @@ def _move_one(
             ) != identity or not stat.S_ISREG(identity.mode):
                 raise OSError("Source changed since classification.")
             digest = hash_descriptor(source_fd)
+            if (
+                entry.approved_content_digest is not None
+                and digest != entry.approved_content_digest
+            ):
+                raise OSError(
+                    "Source no longer matches the accepted recommendation. Scan again."
+                )
             if decision is not None and digest != decision.sha256:
                 raise OSError(
                     "Source no longer matches the approved homework content. Scan again."

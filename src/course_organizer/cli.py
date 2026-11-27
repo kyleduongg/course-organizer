@@ -33,6 +33,7 @@ from course_organizer.pairing import (
     inventory_lectures,
     project_lectures,
 )
+from course_organizer.terminal import safe_terminal_text
 
 app = typer.Typer(
     help="Organize academic files by quarter, course, and material type.",
@@ -77,7 +78,7 @@ def require_config() -> Config:
     try:
         return load_config()
     except ConfigError as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {safe_terminal_text(str(exc))}", err=True)
         raise typer.Exit(1) from exc
 
 
@@ -307,6 +308,19 @@ def preview(
     typer.echo("No files have been modified.")
 
 
+@app.command()
+def recommend(
+    path: Annotated[Path, typer.Argument(help="Local document to analyze.")],
+) -> None:
+    """Show a read-only classification recommendation and supporting evidence."""
+    from course_organizer.recommendation import recommend_file
+    from course_organizer.recommendation_review import show_recommendation
+
+    result = recommend_file(path.expanduser().absolute(), require_config())
+    show_recommendation(result, Console())
+    typer.echo("Recommendation only. No files have been modified.")
+
+
 def _print_pairs(
     console: Console, report: PairingReport, *, projected: bool = False
 ) -> None:
@@ -347,11 +361,13 @@ def _print_pairs(
     else:
         console.print("No relevant lecture materials found.")
     for issue in report.issues:
-        console.print(Text(f"{issue.path}: {issue.explanation}"))
+        console.print(Text(safe_terminal_text(f"{issue.path}: {issue.explanation}")))
     for lecture in report.lectures:
         for issue in (*lecture.issues, *lecture.projection_issues):
             if issue not in report.issues:
-                console.print(Text(f"{issue.path}: {issue.explanation}"))
+                console.print(
+                    Text(safe_terminal_text(f"{issue.path}: {issue.explanation}"))
+                )
 
     def totals(counts: Counter[PairingStatus]) -> str:
         incomplete = (
@@ -374,8 +390,8 @@ def _print_pairs(
 def _pair_paths(existing: tuple[Path, ...], proposed: tuple[Path, ...]) -> str:
     return (
         "\n".join(
-            [f"Existing · {path.name}" for path in existing]
-            + [f"Proposed · {path.name}" for path in proposed]
+            [f"Existing · {safe_terminal_text(path.name)}" for path in existing]
+            + [f"Proposed · {safe_terminal_text(path.name)}" for path in proposed]
         )
         or "—"
     )
@@ -422,32 +438,59 @@ def scan(
         ),
     ] = False,
     interactive: Annotated[
-        bool, typer.Option("--interactive", help="Review incomplete classifications.")
+        bool,
+        typer.Option(
+            "--interactive",
+            help="Review incomplete classifications, or review smart recommendations with --smart.",
+        ),
+    ] = False,
+    smart: Annotated[
+        bool,
+        typer.Option(
+            "--smart",
+            help="Enable local content recommendations, PDF inspection, SHA-256 duplicate checks, and homework versions.",
+        ),
     ] = False,
     show_pairs: Annotated[
         bool,
         typer.Option("--show-pairs", help="Show existing and projected lecture pairs."),
     ] = False,
 ) -> None:
-    """Preview organization for files in a directory."""
+    """Preview organization. Smart recommendations are advisory unless --interactive is set."""
     from course_organizer.file_classifier import DetectionSource
+    from course_organizer.manual import ReviewStopped
     from course_organizer.scanner import ScanError, scan_directory
 
     config = require_config()
+    console = Console()
     try:
         result = scan_directory(
             directory,
             config,
             recursive=recursive,
-            inspect_content=inspect_content,
-            check_duplicates=check_duplicates and not interactive,
-            version_homework=version_homework and not interactive,
+            inspect_content=inspect_content or smart,
+            check_duplicates=check_duplicates and not (interactive or smart),
+            version_homework=version_homework and not (interactive or smart),
         )
+        if smart:
+            from course_organizer.smart import smart_scan
+
+            result = smart_scan(
+                result,
+                config,
+                console=console,
+                review=interactive,
+                interactive=_approval_terminal(),
+                read=input,
+            )
+    except ReviewStopped:
+        typer.echo("Scan review cancelled. No files have been modified.")
+        return
     except ScanError as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {safe_terminal_text(str(exc)) if smart else exc}", err=True)
         raise typer.Exit(1) from exc
 
-    if interactive:
+    if interactive and not smart:
         from course_organizer.manual import review_scan
 
         result = review_scan(
@@ -459,7 +502,6 @@ def scan(
             version_homework=version_homework,
         )
 
-    console = Console()
     table = Table(title=f"Organization Preview · {config.active_quarter}")
     for heading in (
         "Source",
@@ -478,9 +520,9 @@ def scan(
             material = classification.material_type.value
             if classification.material_number is not None:
                 material += f" #{classification.material_number}"
-        status = entry.status.value
+        status_lines = [entry.status.value]
         if entry.explanation != "Classification complete.":
-            status += "\n" + entry.explanation
+            status_lines.append(entry.explanation)
         evidence = entry.duplicate_evidence
         if entry.version_decision is not None:
             for detail in _duplicate_details(
@@ -495,26 +537,36 @@ def scan(
                 for item in evidence
                 if item not in entry.version_decision.duplicate_evidence
             )
-        for detail in _duplicate_details(
-            evidence, result.source_directory, entry.explanation
-        ):
-            status += "\n" + detail
+        status_lines.extend(
+            _duplicate_details(evidence, result.source_directory, entry.explanation)
+        )
         detection = entry.detection_source.value if entry.detection_source else ""
-        if entry.manual_fields and entry.detection_source is not DetectionSource.MANUAL:
-            detection = f"{detection} + Manual" if detection else "Manual"
+        if entry.manual_fields:
+            if entry.detection_source is DetectionSource.RECOMMENDATION:
+                detection += " · Corrected " + ", ".join(entry.manual_fields)
+            elif entry.detection_source is not DetectionSource.MANUAL:
+                detection = f"{detection} + Manual" if detection else "Manual"
         values = (
             entry.source_path.relative_to(result.source_directory).as_posix(),
             (classification.course_code or "") if classification else "",
             material,
             detection,
             entry.relative_destination.as_posix() if entry.relative_destination else "",
-            status,
         )
-        table.add_row(*(Text(value) for value in values))
+        table.add_row(
+            *(Text(safe_terminal_text(value) if smart else value) for value in values),
+            Text(
+                "\n".join(
+                    map(safe_terminal_text, status_lines) if smart else status_lines
+                )
+            ),
+        )
     console.print(table)
     for filename, detail in version_matches:
-        typer.echo(f"{filename!r} · {detail}")
-    console.print(Text(f"Destination root: {config.destination}"))
+        typer.echo(f"{filename!r} · {safe_terminal_text(detail) if smart else detail}")
+    console.print(
+        Text(f"Destination root: {safe_terminal_text(str(config.destination))}")
+    )
     typer.echo(f"Files examined: {result.summary.files_examined}")
     typer.echo(
         " | ".join(
@@ -573,33 +625,59 @@ def organize(
         ),
     ] = False,
     interactive: Annotated[
-        bool, typer.Option("--interactive", help="Review incomplete classifications.")
+        bool,
+        typer.Option(
+            "--interactive",
+            help="Review incomplete classifications, or review smart recommendations with --smart.",
+        ),
     ] = False,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Show the plan without confirmation or writes."),
+    ] = False,
+    smart: Annotated[
+        bool,
+        typer.Option(
+            "--smart",
+            help="Enable local content recommendations, PDF inspection, SHA-256 duplicate checks, and homework versions.",
+        ),
     ] = False,
     show_pairs: Annotated[
         bool,
         typer.Option("--show-pairs", help="Show existing and projected lecture pairs."),
     ] = False,
 ) -> None:
-    """Preview a plan and move eligible files only after terminal approval."""
+    """Preview a plan and move eligible files only after terminal approval.
+
+    Smart recommendations are reviewed on a terminal, including during --dry-run.
+    """
     from course_organizer.manual import ReviewStopped, review_scan
     from course_organizer.organizer import OperationStatus, build_plan, execute_plan
     from course_organizer.scanner import ScanError, ScanStatus, scan_directory
 
     config = require_config()
+    console = Console()
     try:
         result = scan_directory(
             directory,
             config,
             recursive=recursive,
-            inspect_content=inspect_content,
-            check_duplicates=check_duplicates and not interactive,
-            version_homework=version_homework and not interactive,
+            inspect_content=inspect_content or smart,
+            check_duplicates=check_duplicates and not (interactive or smart),
+            version_homework=version_homework and not (interactive or smart),
         )
-        if interactive:
+        if smart:
+            from course_organizer.smart import smart_scan
+
+            result = smart_scan(
+                result,
+                config,
+                console=console,
+                review=True,
+                interactive=_approval_terminal(),
+                read=input,
+            )
+        elif interactive:
             result = review_scan(
                 result,
                 config,
@@ -625,14 +703,19 @@ def organize(
                 label = entry.status.value
             else:
                 label = f"Excluded ({entry.status.value})"
-            typer.echo(
-                f"{label}: {str(entry.source_path)!r}{target} · {entry.explanation}"
+            if entry.approved_content_digest is not None:
+                label += " · Accepted recommendation"
+                if entry.manual_fields:
+                    label += " · Corrected " + ", ".join(entry.manual_fields)
+            explanation = (
+                safe_terminal_text(entry.explanation) if smart else entry.explanation
             )
+            typer.echo(f"{label}: {str(entry.source_path)!r}{target} · {explanation}")
             for detail in _duplicate_details(
                 entry.duplicate_evidence, plan.source_directory, entry.explanation
             ):
-                typer.echo(f"  {detail}")
-        if check_duplicates or version_homework:
+                typer.echo(f"  {safe_terminal_text(detail) if smart else detail}")
+        if check_duplicates or version_homework or smart:
             typer.echo(f"Duplicate: {result.summary.counts[ScanStatus.DUPLICATE]}")
         if show_pairs:
             _print_pairs(
@@ -640,7 +723,8 @@ def organize(
             )
         if not ready:
             typer.echo("Nothing can be moved. No Ready files.")
-            return
+            if not dry_run or not smart:
+                return
         if dry_run:
             typer.echo(
                 f"Dry run. {ready} Ready, {len(plan.entries) - ready} excluded. No files modified."
@@ -651,23 +735,34 @@ def organize(
                 "Organization cancelled. Approval requires a terminal.", err=True
             )
             raise typer.Exit(1)
-        if not typer.confirm(f"Move these {ready} Ready files?", default=False):
+        prompt = f"Move these {ready} Ready files?"
+        approved = (
+            input(f"{prompt} [y/N] ").strip().lower() in {"y", "yes"}
+            if smart
+            else typer.confirm(prompt, default=False)
+        )
+        if not approved:
             typer.echo("Organization cancelled. No files modified.")
             return
     except (ReviewStopped, EOFError, KeyboardInterrupt, typer.Abort):
         typer.echo("Organization cancelled. No files modified.")
         return
     except ScanError as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {safe_terminal_text(str(exc)) if smart else exc}", err=True)
         raise typer.Exit(1) from exc
 
     with _interrupt_checkpoint() as cancelled:
         batch = execute_plan(plan, cancelled=cancelled)
     for operation in batch.operations:
         if operation.entry.status is ScanStatus.READY:
+            explanation = (
+                safe_terminal_text(operation.explanation)
+                if smart
+                else operation.explanation
+            )
             typer.echo(
                 f"{operation.status.value.capitalize()}: "
-                f"{str(operation.entry.source_path)!r} · {operation.explanation}"
+                f"{str(operation.entry.source_path)!r} · {explanation}"
             )
     counts = batch.counts()
     typer.echo(
@@ -677,7 +772,10 @@ def organize(
         f"Uncertain: {counts[OperationStatus.UNCERTAIN]}"
     )
     if batch.stopped:
-        typer.echo(f"Batch stopped: {batch.stopped}", err=True)
+        typer.echo(
+            f"Batch stopped: {safe_terminal_text(batch.stopped) if smart else batch.stopped}",
+            err=True,
+        )
     if (
         batch.stopped
         or counts[OperationStatus.FAILED]

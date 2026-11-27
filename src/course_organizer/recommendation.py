@@ -132,6 +132,7 @@ class RecommendationResult:
     requires_user_approval: Literal[True] = True
     candidate_path: Path | None = None
     candidate_identity: FileIdentity | None = None
+    profile_build_limited: bool = False
 
     @property
     def proposed_relative_destination(self) -> Path | None:
@@ -171,7 +172,12 @@ def _still_current(path: Path, identity: FileIdentity) -> bool:
         return False
 
 
-def _inspect_candidate(path: Path, courses: tuple[str, ...]) -> _Candidate:
+def _inspect_candidate(
+    path: Path,
+    courses: tuple[str, ...],
+    expected_identity: FileIdentity | None,
+    scanned_pdf: ContentResult | None,
+) -> _Candidate:
     if (
         not path.is_absolute()
         or ".." in path.parts
@@ -191,6 +197,8 @@ def _inspect_candidate(path: Path, courses: tuple[str, ...]) -> _Candidate:
     try:
         with directory_fd(path.parent) as parent:
             identity = identity_at(parent, path.name)
+            if expected_identity is not None and identity != expected_identity:
+                return _changed(path)
             if not stat.S_ISREG(identity.mode) or identity.links != 1:
                 return _failure(
                     path,
@@ -226,7 +234,7 @@ def _inspect_candidate(path: Path, courses: tuple[str, ...]) -> _Candidate:
                 ):
                     return _changed(path)
                 legacy_pdf = (
-                    detect_pdf_course(path, courses, source_fd=fd)
+                    scanned_pdf or detect_pdf_course(path, courses, source_fd=fd)
                     if file_format is DocumentFormat.PDF
                     else None
                 )
@@ -354,13 +362,16 @@ class RecommendationEngine:
     Every model invocation independently excludes the candidate's full digest.
     """
 
-    def __init__(self, config: Config) -> None:
+    def __init__(
+        self, config: Config, *, max_profile_builds: int | None = None
+    ) -> None:
         self._config = config
+        self._remaining_builds = max_profile_builds
         self._scope: tuple[Path, str, tuple[str, ...]] | None = None
         self._reference: tuple[CourseProfile, ...] | None = None
         self._sample_identities: frozenset[str] = frozenset()
 
-    def _profiles(self, digest: str) -> tuple[CourseProfile, ...]:
+    def _profiles(self, digest: str) -> tuple[CourseProfile, ...] | None:
         config = self._config
         scope = (config.configured_destination, config.quarter, tuple(config.courses))
         if scope != self._scope:
@@ -369,6 +380,10 @@ class RecommendationEngine:
             self._sample_identities = frozenset()
         if self._reference is not None and digest not in self._sample_identities:
             return self._reference
+        if self._remaining_builds is not None:
+            if self._remaining_builds <= 0:
+                return None
+            self._remaining_builds -= 1
         profiles = build_course_profiles(config, exclude_content_identity=digest)
         if self._reference is None and all(
             not profile.coverage.candidates_excluded for profile in profiles
@@ -381,12 +396,20 @@ class RecommendationEngine:
             )
         return profiles
 
-    def recommend(self, path: str | Path) -> RecommendationResult:
+    def recommend(
+        self,
+        path: str | Path,
+        *,
+        expected_identity: FileIdentity | None = None,
+        scanned_pdf: ContentResult | None = None,
+    ) -> RecommendationResult:
         """Analyze an absolute candidate path without authorizing organization."""
         path = Path(path)
         courses = tuple(self._config.courses)
         original = classify(path, courses)
-        candidate = _inspect_candidate(path, courses)
+        candidate = _inspect_candidate(
+            path, courses, expected_identity, scanned_pdf if expected_identity else None
+        )
         result = self._combine(path, original, candidate, courses)
         if candidate.identity is not None and not _still_current(
             path, candidate.identity
@@ -416,6 +439,7 @@ class RecommendationEngine:
         )
         course = None
         course_prediction = None
+        profile_build_limited = False
         profiles: tuple[CourseProfile, ...] = ()
         conflicts = []
         explanations = [extraction.explanation] if extraction.explanation else []
@@ -438,12 +462,19 @@ class RecommendationEngine:
             and extraction.status is ExtractionStatus.SUCCESS
             and extraction.text.strip()
         ):
-            profiles = self._profiles(candidate.digest)
-            course_prediction = predict_course(
-                extraction, profiles, candidate_content_identity=candidate.digest
-            )
-            course = course_prediction.recommended_course
-            explanations.append(course_prediction.explanation)
+            reference = self._profiles(candidate.digest)
+            if reference is None:
+                profile_build_limited = True
+                explanations.append(
+                    "Course similarity skipped: batch profile build limit reached."
+                )
+            else:
+                profiles = reference
+                course_prediction = predict_course(
+                    extraction, profiles, candidate_content_identity=candidate.digest
+                )
+                course = course_prediction.recommended_course
+                explanations.append(course_prediction.explanation)
         else:
             explanations.append(
                 "No explicit registered course or usable candidate text for similarity."
@@ -553,6 +584,7 @@ class RecommendationEngine:
             tuple(explanations),
             candidate_path=path,
             candidate_identity=candidate.identity,
+            profile_build_limited=profile_build_limited,
         )
 
 

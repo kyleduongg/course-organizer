@@ -6,9 +6,16 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
-from course_organizer.classifier import ACADEMIC_EXTENSIONS, ClassificationResult
+from course_organizer.classifier import (
+    ACADEMIC_EXTENSIONS,
+    MAX_MATERIAL_NUMBER,
+    NUMBER_REQUIRED_TYPES,
+    ClassificationResult,
+    MaterialType,
+    classification_reasons,
+)
 from course_organizer.config import Config, config_path
 from course_organizer.duplicates import (
     Candidate,
@@ -27,6 +34,7 @@ from course_organizer.filesystem import (
     open_directory_no_follow,
     open_regular_candidate,
 )
+from course_organizer.hashing import regular_identity
 from course_organizer.naming import generate_destination
 from course_organizer.versioning import (
     HomeworkFamily,
@@ -36,6 +44,9 @@ from course_organizer.versioning import (
     homework_family,
     plan_family,
 )
+
+if TYPE_CHECKING:
+    from course_organizer.recommendation_review import AcceptedClassification
 
 
 class ScanStatus(str, Enum):
@@ -68,6 +79,7 @@ class ScanEntry:
     duplicate_evidence: tuple[DuplicateEvidence, ...] = ()
     destination_occupied: bool = False
     version_decision: VersionDecision | None = None
+    approved_content_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +225,7 @@ def _scan_file(
         classification,
         detected.detection_source,
         source_identity=identity,
+        automatic_evidence=detected,
     )
     if classification.extension not in ACADEMIC_EXTENSIONS:
         return replace(
@@ -221,7 +234,7 @@ def _scan_file(
             explanation="Unsupported academic file extension.",
         )
     if not classification.complete:
-        return replace(entry, automatic_evidence=detected)
+        return entry
     return propose_destination(entry, classification, config)
 
 
@@ -282,6 +295,81 @@ def review_source_issue(path: Path, root: Path, config: Config) -> str | None:
     except (OSError, RuntimeError, ScanError) as exc:
         return f"Cannot check source: {exc}"
     return None
+
+
+def apply_accepted_classification(
+    entry: ScanEntry, accepted: "AcceptedClassification", config: Config, root: Path
+) -> ScanEntry:
+    """Bind a reviewed classification to its scanned source and revalidate naming."""
+    path = entry.source_path
+    classification = accepted.classification
+    kind = classification.material_type
+    number = classification.material_number
+    issue: str | None
+    if (
+        entry.status
+        not in {ScanStatus.NEEDS_REVIEW, ScanStatus.READY, ScanStatus.COLLISION}
+        or entry.automatic_evidence is None
+        or accepted.source_path != path
+        or accepted.source_identity != entry.source_identity
+        or accepted.source_identity.links != 1
+        or classification.original_filename != path.name
+        or classification.extension != path.suffix.lower()
+        or classification.course_code not in config.courses
+        or not classification.complete
+        or classification_reasons(
+            classification.course_code, kind, number, classification.extension
+        )
+        or (
+            number is not None
+            and (
+                (
+                    kind not in NUMBER_REQUIRED_TYPES
+                    and kind is not MaterialType.FLASHCARDS
+                )
+                or type(number) is not int
+                or not 1 <= number <= MAX_MATERIAL_NUMBER
+            )
+        )
+    ):
+        issue = "Accepted classification does not match an eligible scanned source."
+    else:
+        issue = review_source_issue(path, root, config)
+        if issue is None:
+            try:
+                if regular_identity(path) != accepted.source_identity:
+                    raise OSError("Source changed after classification acceptance.")
+            except OSError:
+                issue = "Source could not be verified after classification acceptance."
+    if issue:
+        return replace(
+            entry,
+            status=ScanStatus.ERROR,
+            explanation=issue,
+            relative_destination=None,
+            absolute_destination=None,
+        )
+    corrections = accepted.corrections
+    fields = tuple(
+        field
+        for field, value in (
+            ("course", corrections.course_code),
+            ("material type", corrections.material_type),
+            ("material number", corrections.material_number),
+        )
+        if value is not None
+    )
+    return propose_destination(
+        replace(
+            entry,
+            explanation="Classification complete.",
+            detection_source=DetectionSource.RECOMMENDATION,
+            manual_fields=fields,
+            approved_content_digest=accepted.sha256,
+        ),
+        classification,
+        config,
+    )
 
 
 def scan_directory(

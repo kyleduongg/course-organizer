@@ -15,6 +15,7 @@ from course_organizer.content import ContentResult, detect_pdf_course
 
 class DetectionSource(str, Enum):
     MANUAL = "Manual"
+    RECOMMENDATION = "Accepted recommendation"
     FILENAME = "Filename"
     PDF_CONTENT = "PDF content"
     UNRESOLVED = "Unresolved"

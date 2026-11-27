@@ -2,7 +2,8 @@
 
 A Python 3.11 CLI for configuring academic quarters and courses and classifying
 academic files, with directory-wide previews, optional local PDF text detection,
-and file organization and undo after explicit approval.
+smart local classification recommendations, and file organization and undo
+after explicit approval.
 
 ## Usage
 
@@ -40,7 +41,7 @@ quarter name. `quarter list` shows quarters in calendar order with course counts
 and marks the active one. `quarter set` now switches between existing quarters
 and restores their registrations. To start a quarter, use `quarter new`.
 Courses may be registered in multiple quarters. Course commands, `config show`,
-`classify`, `preview`, `scan`, and `organize` all use the active quarter,
+`classify`, `preview`, `recommend`, `scan`, and `organize` all use the active quarter,
 including during PDF inspection. Preview paths start with the active quarter below the destination.
 
 Existing single-quarter settings are loaded as one registered quarter with
@@ -1007,6 +1008,83 @@ including the configuration and journal, live under a new temporary directory.
 )
 ```
 
+## Smart classification (Phase 14.6.7)
+
+```bash
+course-organizer recommend PATH
+course-organizer scan DIRECTORY --smart
+course-organizer scan DIRECTORY --smart --interactive
+course-organizer organize DIRECTORY --smart --dry-run
+course-organizer organize DIRECTORY --smart
+```
+
+Prefix these commands with `uv run` when running from the repository.
+`recommend` analyzes one local file and shows the original classification,
+recommended fields, provisional standardized destination, available similarity
+rankings, and material evidence. It also reports open fields, conflicts, and
+extraction limitations. It performs no review or writes.
+
+`--smart` includes `--inspect-content`, `--check-duplicates`, and
+`--version-homework`. Passing any of those options explicitly is redundant.
+`--recursive` and `--show-pairs` remain independent. The individual options and
+legacy manual review keep their behavior when `--smart` is omitted.
+
+- `scan --smart` displays proposals alongside the read-only scanner preview.
+  `scan --smart --interactive` adds in-memory recommendation review on a
+  terminal. The classifications apply only to that preview.
+- `organize --smart` offers recommendation review on a terminal by default,
+  including with `--dry-run`. The `--interactive` flag is redundant here.
+  Dry run prints the validated plan without a movement prompt, directory
+  creation, configuration updates, or operation history writes.
+- Without a terminal, neither command accepts recommendations. An actual
+  organization run requires a terminal even if its plan includes Ready
+  files from automatic classification. Each invocation has its own review.
+
+Directory discovery, filename classification, and the existing first-three-page
+PDF course check run first. Smart analysis considers eligible PDF, TXT, and MD
+files with incomplete or ambiguous classification first, then checks complete
+classifications for evidence the filename classifier may have missed. Within
+each group it uses source-relative path order. The fast path retains a complete
+lecture slide classification with a simple `COURSE lecture NUMBER` stem
+(space, hyphen, or underscore separators, case-insensitive, 1–3 digits) when
+the initial pass found no ambiguity. Other allowlisted academic formats keep
+their normal classification. Hidden, excluded, unreadable, linked, or
+unsupported sources cannot enter the plan through a recommendation.
+
+Deeper analysis takes up to 24 candidates and 96 MiB of combined candidate
+input size per invocation, with the existing 20 MiB cap on each candidate.
+The input budget counts a candidate's size once, including attempts that fail.
+A candidate exceeding the remaining byte allowance can be skipped while a
+later smaller one fits. Files skipped for a limit are identified and held for
+review. Discovery, initial PDF course inspection, and duplicate and homework
+hashing use their existing workflows outside this deeper analysis budget.
+
+One engine reuses safe in-memory course profiles and allows up to three
+reference builds. Exact SHA-256 copies of each candidate are excluded from
+similarity. If a reusable profile snapshot could contain the candidate and
+the build limit prevents a new one, course similarity is skipped and reported.
+Similarity can abstain when references are sparse or scores are too close.
+Explicit registered course evidence takes precedence over similarity, with
+conflicting explicit courses requiring review. Extraction uses bounded samples
+and can miss evidence outside them. PDF parsing has no hard decoded-memory
+or CPU bound. No OCR is performed.
+
+At the review prompt, use `bulk` to accept complete, conflict-free
+recommendations that still match their analyzed source. Use `inspect N` for
+details, `accept N` for individual approval, or `edit N` to resolve a partial or
+conflicting recommendation. Editing retains reliable fields. Use `skip N`,
+`skip unresolved`, or `done` to leave files without an approved classification,
+and `q` to cancel the whole review. Review ordinals follow the summary order.
+
+The scanner validates accepted classifications, regenerates standardized paths,
+checks collisions and duplicates, and allocates homework versions before
+showing the Ready plan. Type `y` or `yes` at the separate movement prompt to
+authorize the displayed destinations. Empty, invalid, or interrupted input
+leaves the files in place. The organizer checks each approved source and its
+content again before movement. Confirmed moves use the existing journal and
+`undo` command. Processing stays local. Extracted text, profiles, similarity
+models, and recommendation evidence are kept in memory for the invocation.
+
 ## Classification recommendations (Python API)
 
 Pass an absolute candidate path and an in-memory `Config` to
@@ -1037,8 +1115,7 @@ cosine scores and material evidence weights retain their original meanings.
   filename-based proposal with extraction-failure status. An unsafe, unreadable,
   or changed candidate cannot receive a destination.
 - A proposed path requires explicit user approval and the scan and organization
-  pipeline's checks. The API makes read-only recommendations and has no CLI
-  entry point.
+  pipeline's checks. The Python API makes read-only recommendations.
 
 For supported documents, the engine hashes the full candidate with SHA-256
 and verifies file identity across hashing, extraction, any legacy PDF
