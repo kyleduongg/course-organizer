@@ -26,7 +26,7 @@ from course_organizer.filesystem import (
     identity_at,
     open_regular_candidate,
 )
-from course_organizer.hashing import hash_descriptor
+from course_organizer.hashing import hash_descriptor, hash_file
 from course_organizer.history import (
     HistoryError,
     Journal,
@@ -351,8 +351,9 @@ def _move_one(
             verify_inventory(decision.family, config, inventory)
         with ExitStack() as stack:
             source_parent = stack.enter_context(directory_fd(source.parent))
+            source_file = stack.enter_context(ExitStack())
             source_fd = open_regular_candidate(source_parent, source.name)
-            stack.callback(os.close, source_fd)
+            source_file.callback(os.close, source_fd)
             if FileIdentity.from_stat(
                 os.fstat(source_fd)
             ) != identity or not stat.S_ISREG(identity.mode):
@@ -469,11 +470,25 @@ def _move_one(
                     "Source path was recreated during movement. Inspect both paths."
                 )
             if decision is not None and inventory is not None and version is not None:
+                # A filesystem can expose the final ctime when the source
+                # descriptor closes. Verify only the file this move produced.
+                source_file.close()
+                settled = identity_at(parent, destination.name)
+                if settled != final and (
+                    settled != replace(final, changed_ns=settled.changed_ns)
+                    or hash_file(destination, settled) != digest
+                ):
+                    raise OSError(
+                        "Destination changed after closing the source. Inspect both paths."
+                    )
+                _verify_destination_parent(
+                    plan.settings.destination, destination, parent
+                )
                 moved_versions[decision.family] = VersionInventory(
                     directory_identity(parent),
                     (
                         *inventory.versions,
-                        ExistingVersion(version, destination, final, digest),
+                        ExistingVersion(version, destination, settled, digest),
                     ),
                 )
         status = OperationStatus.MOVED

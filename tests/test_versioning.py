@@ -426,7 +426,10 @@ def test_case_insensitive_proposed_path_conflict_preserves_exclusion(workspace):
     assert b == other_proposal
 
 
-def test_inventory_change_between_moves_preserves_later_source(workspace, monkeypatch):
+@pytest.mark.parametrize("change", ["edit", "new-version", "occupied"])
+def test_inventory_change_between_moves_preserves_later_source(
+    workspace, monkeypatch, change
+):
     from course_organizer.history import Journal
 
     inbox, config = workspace
@@ -435,15 +438,102 @@ def test_inventory_change_between_moves_preserves_later_source(workspace, monkey
     plan = build_plan(preview(workspace), config)
     finish = Journal.finish
 
-    def finish_then_edit(self, intent, status, explanation):
+    target = folder(config) / "homework_v2.pdf"
+    unexpected = (
+        folder(config) / "homework_v4.pdf" if change == "new-version" else target
+    )
+
+    def finish_then_change(self, intent, status, explanation):
         finish(self, intent, status, explanation)
         if intent.source == first:
-            intent.destination.write_bytes(b"external edit")
+            path = intent.destination if change == "edit" else unexpected
+            path.write_bytes(b"external edit")
 
-    monkeypatch.setattr(Journal, "finish", finish_then_edit)
+    monkeypatch.setattr(Journal, "finish", finish_then_change)
     a, b = execute_plan(plan).operations
     assert a.status is OperationStatus.MOVED
     assert b.status is OperationStatus.FAILED
     assert "Scan again" in b.explanation
     assert second.read_bytes() == b"second revision"
-    assert not (folder(config) / "homework_v2.pdf").exists()
+    if change == "occupied":
+        assert target.read_bytes() == b"external edit"
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("at_close", ["stable", "settle-ctime", "edit"])
+def test_interleaved_homework_revisions_and_undo(workspace, monkeypatch, at_close):
+    from course_organizer.undo import UndoStatus, build_undo_plan, execute_undo
+
+    inbox, config = workspace
+    empty = folder(config).with_name("Homework02")
+    existing = write(folder(config) / "homework.pdf", b"existing revision")
+    inputs = {
+        write(inbox / f"{prefix}/DSC140A hw{number}.pdf", data): (target, data)
+        for prefix, number, target, data in (
+            ("a", 2, empty / "homework.pdf", b"first hw2"),
+            ("b", 3, existing.with_name("homework_v2.pdf"), b"second hw3"),
+            ("c", 2, empty / "homework_v2.pdf", b"second hw2"),
+            ("d", 3, existing.with_name("homework_v3.pdf"), b"third hw3"),
+        )
+    }
+    plan = build_plan(preview(workspace, recursive=True), config)
+    assert [entry.absolute_destination for entry in plan.entries] == [
+        target for target, _ in inputs.values()
+    ]
+    by_inode = {source.stat().st_ino: source for source in inputs}
+    settled = set()
+    close = os.close
+
+    def close_then_settle(fd):
+        source = by_inode.get(os.fstat(fd).st_ino)
+        close(fd)
+        if source is not None and source not in settled and not source.exists():
+            destination, data = inputs[source]
+            before = destination.stat()
+            if at_close == "edit":
+                destination.write_bytes(b"x" * len(data))
+                os.utime(destination, ns=(before.st_atime_ns, before.st_mtime_ns))
+            else:
+                # Simulate a filesystem exposing the move's final ctime at close.
+                destination.chmod(before.st_mode)
+            assert destination.stat().st_ctime_ns != before.st_ctime_ns
+            settled.add(source)
+
+    with monkeypatch.context() as patch:
+        if at_close != "stable":
+            patch.setattr(os, "close", close_then_settle)
+        result = execute_plan(plan)
+
+    if at_close == "edit":
+        first, *remaining = result.operations
+        assert first.status is OperationStatus.UNCERTAIN
+        assert "Destination changed after closing the source" in first.explanation
+        assert result.stopped
+        assert settled == {first.entry.source_path}
+        for op in remaining:
+            assert op.status is OperationStatus.UNCHANGED
+            target, data = inputs[op.entry.source_path]
+            assert op.entry.source_path.read_bytes() == data
+            assert not target.exists()
+        return
+    assert [
+        (op.status, op.explanation)
+        for op in result.operations
+        if op.status is not OperationStatus.MOVED
+    ] == []
+    if at_close == "settle-ctime":
+        assert settled == inputs.keys()
+    for source, (target, data) in inputs.items():
+        assert not source.exists()
+        assert target.read_bytes() == data
+
+    undo = build_undo_plan()
+    assert undo is not None
+    assert [op.status for op in execute_undo(undo).operations] == [
+        UndoStatus.RESTORED
+    ] * 4
+    for source, (target, data) in inputs.items():
+        assert source.read_bytes() == data
+        assert not target.exists()
+    assert existing.read_bytes() == b"existing revision"
