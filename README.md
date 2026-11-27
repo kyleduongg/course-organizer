@@ -1006,3 +1006,57 @@ including the configuration and journal, live under a new temporary directory.
   grep -F 'homework_v3.pdf' "$scratch/.config.json.operations.jsonl"
 )
 ```
+
+## Classification recommendations (Python API)
+
+Pass an absolute candidate path and an in-memory `Config` to
+`course_organizer.recommendation.recommend_file(path, config)`. For a group of
+candidates, instantiate `RecommendationEngine(config)` and call
+`engine.recommend(path)` for each one. Keep the engine scoped to a batch and
+create a new instance after changes to the organized reference collection.
+
+The result preserves the original filename classification alongside the
+suggested course, material type, and number. It includes explicit course
+matches by source, separate course and material rankings when available,
+conflicts, unresolved fields, and extraction and profile coverage. Course
+cosine scores and material evidence weights retain their original meanings.
+
+- Registered course identifiers in the filename, legacy PDF inspection,
+  sampled text, and PDF title, subject, or keywords have equal precedence.
+  A disagreement leaves the course unresolved. Similarity runs only when no
+  explicit course was identified and usable text can be analyzed.
+- A material prediction can correct the original filename classification.
+  With weak or absent material evidence, the original type can supply a
+  fallback when the available material labels agree. A material number must
+  have unique evidence for the selected type. An exam number mentioned in a
+  flashcard title does not supply a lecture number.
+- A conflict blocks a complete proposal while leaving independently
+  supported fields visible. Naming uses the existing standardized layout.
+  Academic extensions without extraction support may get a filename-only
+  recommendation. A malformed or oversized file may still have a provisional
+  filename-based proposal with extraction-failure status. An unsafe, unreadable,
+  or changed candidate cannot receive a destination.
+- A proposed path requires explicit user approval and the scan and organization
+  pipeline's checks. The API makes read-only recommendations and has no CLI
+  entry point.
+
+For supported documents, the engine hashes the full candidate with SHA-256
+and verifies file identity across hashing, extraction, any legacy PDF
+inspection, and recommendation generation. Candidate paths must support
+descriptor-relative, no-follow inspection. The candidate digest is passed to
+profile construction and similarity prediction to exclude exact copies.
+Profiles sample only the active quarter and registered courses. A reusable
+profile snapshot can be shared until a candidate matches a retained sample.
+That candidate gets its own bounded build so the excluded sample can be
+replaced when other references are available.
+
+Per candidate, the byte limit for content analysis and full hashing is 20 MiB.
+Text extraction reads up to 1 MiB and returns up to 200,000 characters.
+PDF extraction samples at most 12 pages, with a separate legacy inspection
+of the first three pages. Reference builds inspect at most 12 courses and,
+per course, consider at most 256 entries per category, inspect at most 24
+documents, budget 32 MiB of input, and retain at most 8 samples of 12,000
+characters each. Similarity fits a candidate-specific model with up to
+16,000 vocabulary terms. A large batch still needs its own aggregate work
+budget. In-process PDF parsing can exceed the input bounds in decoded memory
+and CPU time, and reads may update filesystem access times.

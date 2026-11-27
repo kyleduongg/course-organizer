@@ -14,11 +14,15 @@ from course_organizer.filesystem import (
 CHUNK_SIZE = 1024 * 1024
 
 
-def hash_descriptor(descriptor: int) -> str:
+def hash_descriptor(
+    descriptor: int, *, expected_identity: FileIdentity | None = None
+) -> str:
     """Hash an open regular file from the beginning and reject changes."""
     before = FileIdentity.from_stat(os.fstat(descriptor))
     if not stat.S_ISREG(before.mode):
         raise OSError("Expected a regular file.")
+    if expected_identity is not None and before != expected_identity:
+        raise OSError("File changed before hashing. Scan again.")
     os.lseek(descriptor, 0, os.SEEK_SET)
     digest = hashlib.sha256()
     size = 0
