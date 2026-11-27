@@ -30,7 +30,7 @@ related materials together.
 ## Installation
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and have
-Git available. Course Organizer requires Python 3.11 or newer.
+Git available. Course Organizer requires Python 3.10 or newer.
 
 Run these commands inside a uv-managed Python project:
 

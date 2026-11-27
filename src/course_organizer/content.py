@@ -10,13 +10,13 @@ import sys
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from enum import StrEnum
 from io import BytesIO
 from pathlib import Path
 from threading import get_ident
 
 from pypdf import PdfReader
 
+from course_organizer._compat import StrEnum
 from course_organizer.config import normalize_course
 from course_organizer.filesystem import (
     FileIdentity,

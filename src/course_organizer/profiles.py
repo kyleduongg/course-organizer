@@ -5,10 +5,10 @@ import re
 import stat
 from collections import Counter
 from dataclasses import dataclass, field
-from enum import StrEnum
 from itertools import islice, zip_longest
 from pathlib import Path
 
+from course_organizer._compat import StrEnum
 from course_organizer.config import Config, normalize_course, validate_quarter
 from course_organizer.content import (
     DocumentFormat,

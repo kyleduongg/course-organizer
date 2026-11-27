@@ -11,9 +11,9 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 
+from course_organizer._compat import StrEnum
 from course_organizer.classifier import (
     MAX_MATERIAL_NUMBER,
     NUMBER_REQUIRED_TYPES,

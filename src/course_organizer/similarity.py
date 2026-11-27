@@ -12,7 +12,6 @@ related documents can remain even when a digest is available.
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import StrEnum
 from itertools import islice
 
 from scipy.sparse import csr_matrix  # type: ignore[import-untyped]
@@ -22,6 +21,7 @@ from sklearn.feature_extraction.text import (  # type: ignore[import-untyped]
 )
 from sklearn.preprocessing import normalize  # type: ignore[import-untyped]
 
+from course_organizer._compat import StrEnum
 from course_organizer.content import (
     MAX_EXTRACTED_CHARACTERS,
     MAX_METADATA_CHARACTERS,

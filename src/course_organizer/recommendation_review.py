@@ -3,13 +3,13 @@
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from enum import StrEnum
 from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from course_organizer._compat import StrEnum
 from course_organizer.classifier import (
     MAX_MATERIAL_NUMBER,
     NUMBER_REQUIRED_TYPES,

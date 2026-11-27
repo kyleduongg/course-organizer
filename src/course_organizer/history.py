@@ -7,7 +7,7 @@ import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields, replace
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -253,8 +253,14 @@ def _validate_history(descriptor: int) -> tuple[HistoricalMove, ...]:
                         r"[a-f0-9]{32}", identifier
                     ):
                         raise ValueError
-                timestamp = datetime.fromisoformat(record["timestamp"])
-                if timestamp.tzinfo != UTC or type(record["version"]) is not int:
+                timestamp_text = record["timestamp"]
+                if isinstance(timestamp_text, str) and timestamp_text.endswith("Z"):
+                    timestamp_text = timestamp_text[:-1] + "+00:00"
+                timestamp = datetime.fromisoformat(timestamp_text)
+                if (
+                    timestamp.tzinfo != timezone.utc
+                    or type(record["version"]) is not int
+                ):
                     raise ValueError
                 common = {"operation_id", "batch_id", "timestamp", "version", "status"}
                 if record["version"] == 2:
@@ -388,7 +394,9 @@ class Journal:
     def _append(self, record: dict[str, object], *, version: int = 1) -> None:
         try:
             self.verify()
-            record.update(version=version, timestamp=datetime.now(UTC).isoformat())
+            record.update(
+                version=version, timestamp=datetime.now(timezone.utc).isoformat()
+            )
             data = (json.dumps(record, ensure_ascii=True) + "\n").encode("utf-8")
             if os.write(self.descriptor, data) != len(data):
                 raise HistoryError("Incomplete journal write.")

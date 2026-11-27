@@ -20,10 +20,10 @@ import os
 import re
 import stat
 from dataclasses import dataclass, replace
-from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
+from course_organizer._compat import StrEnum
 from course_organizer.classifier import (
     ACADEMIC_EXTENSIONS,
     NUMBER_REQUIRED_TYPES,
