@@ -31,6 +31,7 @@ class ManualDecision:
     course_code: str | None = None
     material_type: MaterialType | None = None
     material_number: int | None = None
+    lecture_part: int | None = None
 
 
 def apply_manual_decision(
@@ -62,6 +63,20 @@ def apply_manual_decision(
                 f"Material number must be between 1 and {MAX_MATERIAL_NUMBER}."
             )
 
+    part = (
+        original.lecture_part
+        if kind is original.material_type and number == original.material_number
+        else None
+    )
+    if decision.lecture_part is not None:
+        if kind not in {MaterialType.LECTURE, MaterialType.TRANSCRIPT}:
+            raise ValueError("Only lectures and transcripts use a lecture part.")
+        if (
+            type(decision.lecture_part) is not int
+            or not 0 <= decision.lecture_part <= MAX_MATERIAL_NUMBER
+        ):
+            raise ValueError("Invalid lecture part.")
+        part = decision.lecture_part or None
     reasons = classification_reasons(course, kind, number, original.extension)
     if reasons:
         raise ValueError(" ".join(reasons))
@@ -71,6 +86,7 @@ def apply_manual_decision(
             ("course", decision.course_code),
             ("material type", decision.material_type),
             ("material number", decision.material_number),
+            ("lecture part", decision.lecture_part),
         )
         if value is not None
     )
@@ -93,6 +109,7 @@ def apply_manual_decision(
         course_code=course,
         material_type=kind,
         material_number=number,
+        lecture_part=part,
         complete=True,
         explanation=None,
     )
@@ -142,6 +159,7 @@ def review_scan(
     cancel_on_stop: bool = False,
     check_duplicates: bool = False,
     version_homework: bool = False,
+    version_materials: bool = False,
 ) -> ScanResult:
     """Review pending entries and return the updated in-memory scan."""
     entries = list(result.entries)
@@ -241,8 +259,11 @@ def review_scan(
         entries,
         result.summary.files_examined,
         duplicate_config=config
-        if check_duplicates or result.check_duplicates
+        if check_duplicates or result.check_duplicates or version_materials
         else None,
-        version_config=config if version_homework or result.version_homework else None,
+        version_config=config
+        if version_homework or result.version_homework or version_materials
+        else None,
+        version_materials=version_materials or result.version_materials,
     )
     return replace(updated, root_identity=result.root_identity)

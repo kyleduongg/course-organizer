@@ -314,7 +314,8 @@ def test_destination_changed_after_acceptance(
     result = run("organize", inbox, "--smart", "--dry-run")
     assert result.exit_code == 0, result.output
     assert "#1 · accepted" in result.output
-    assert f"Excluded ({'Duplicate' if same else 'Collision'})" in result.output
+    assert "Excluded (Error)" in result.output
+    assert "inventory changed" in result.output
     assert "No Ready files" in result.output
     assert source.exists() and target.exists()
     assert not history_path().exists()
@@ -516,14 +517,16 @@ def test_destination_occupied_after_final_plan_is_never_reallocated(
     result = run("organize", inbox, "--smart")
     assert result.exit_code == 1, result.output
     assert str(approved) in result.output
-    assert "Destination is occupied" in result.output
+    assert "inventory changed" in result.output
     assert "Moved: 0" in result.output
     assert source.exists()
     assert alternate_case.read_text() == "Racing destination"
     assert not approved.exists()
 
 
-def test_batch_collision_between_two_accepted_recommendations(inbox, config, terminal):
+def test_distinct_versions_between_two_accepted_recommendations(
+    inbox, config, terminal
+):
     save_config(config)
     for index in range(2):
         write(
@@ -532,9 +535,9 @@ def test_batch_collision_between_two_accepted_recommendations(inbox, config, ter
         )
     result = run("organize", inbox, "--smart", "--dry-run", answers="bulk\ndone\n")
     assert result.exit_code == 0, result.output
-    assert result.output.count("Excluded (Collision)") == 2
-    assert "Multiple source files target this destination" in result.output
-    assert "Dry run. 0 Ready, 2 excluded." in result.output
+    assert "Lecture03/slides.txt" in result.output
+    assert "Lecture03/slides_v2.txt" in result.output
+    assert "Dry run. 2 Ready, 0 excluded." in result.output
     assert not config.destination.exists()
 
 
@@ -617,3 +620,69 @@ def test_smart_scan_recommends_large_pdf_without_movement(inbox, config):
     assert "Ready: 0" in result.output
     assert source.is_file()
     assert not config.destination.exists()
+
+
+def test_pending_recommendation_does_not_stale_a_batch_only_collision(inbox, config):
+    from io import StringIO
+
+    from rich.console import Console
+
+    from course_organizer.scanner import ScanStatus, scan_directory
+
+    ready = inbox / f"{MODEL} Lecture 4.pdf"
+    pending = inbox / f"{MODEL} Lecture 4 backup.pdf"
+    make_pdf(ready, [f"{MODEL}\nLecture 4\nSlide 1\nSlide 2"])
+    make_pdf(pending, [f"{MODEL}\nLecture 4\nSlide 1\nSlide 3"])
+    scan = scan_directory(inbox, config, snapshot_versions=True)
+    assert all(entry.status is ScanStatus.COLLISION for entry in scan.entries)
+
+    reviewed = smart.smart_scan(
+        scan,
+        config,
+        console=Console(file=StringIO()),
+        review=False,
+        interactive=False,
+        read=lambda _: pytest.fail("Unexpected input"),
+    )
+    by_path = {entry.source_path: entry for entry in reviewed.entries}
+    assert by_path[ready].status is ScanStatus.READY
+    assert by_path[ready].relative_destination.name == "slides.pdf"
+    assert by_path[pending].status is ScanStatus.NEEDS_REVIEW
+    assert not config.destination.exists()
+
+
+def test_accepted_lecture_copies_and_distinct_versions(inbox, config, terminal):
+    save_config(config)
+    common = f"{MODEL}\nLecture 3\nSlide 1\nSlide 2"
+    write(inbox / "a.txt", common)
+    write(inbox / "b.txt", common)
+    write(inbox / "c.txt", common + "\nA distinct revision")
+    result = run("organize", inbox, "--smart", "--dry-run", answers="bulk\ndone\n")
+    assert result.exit_code == 0, result.output
+    assert "Lecture03/slides.txt" in result.output
+    assert "Lecture03/slides_v2.txt" in result.output
+    assert "Excluded (Duplicate)" in result.output
+    assert "Dry run. 2 Ready, 1 excluded." in result.output
+
+
+def test_content_lecture_part_reaches_the_approved_path(inbox, config, terminal):
+    save_config(config)
+    make_pdf(
+        inbox / "packet (8).pdf", [f"{MODEL}\nLecture 03 | Part 2\nSlide 1\nSlide 2"]
+    )
+    result = run("organize", inbox, "--smart", "--dry-run", answers="bulk\ndone\n")
+    assert result.exit_code == 0, result.output
+    assert "Lecture03/slides_part02.pdf" in result.output
+    assert "Dry run. 1 Ready, 0 excluded." in result.output
+
+
+def test_conflicting_explicit_lecture_parts_require_review(inbox, config, terminal):
+    save_config(config)
+    make_pdf(
+        inbox / f"{MODEL} Lecture 03 Part 1.pdf",
+        [f"{MODEL}\nLecture 03 | Part 2\nSlide 1\nSlide 2"],
+    )
+    result = run("organize", inbox, "--smart", "--dry-run", answers="bulk\ndone\n")
+    assert result.exit_code == 0, result.output
+    assert "lecture_part" in result.output
+    assert "Dry run. 0 Ready, 1 excluded." in result.output

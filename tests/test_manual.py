@@ -78,7 +78,7 @@ def test_choose_course(
 def test_material_and_required_number(source: Path, config: Config) -> None:
     (source / "DSC140A 2026-11-26 draft 2.md").touch()
     read = Mock(
-        side_effect=["13", "oops", "3", "0", "-2", "1.5", "1000", "2026", "999"]
+        side_effect=["14", "oops", "3", "0", "-2", "1.5", "1000", "2026", "999"]
     )
     write = Mock()
     reviewed = review_scan(

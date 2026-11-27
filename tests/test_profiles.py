@@ -311,3 +311,45 @@ def test_profile_reads_leave_no_artifacts(
     assert snapshot() == before
     assert not isolated_config.exists()
     assert "Invented private coursework phrase" not in caplog.text
+
+
+def test_lecture_sampling_spans_the_course_before_retaining_revisions(
+    config, monkeypatch
+):
+    monkeypatch.setattr(profiles, "MAX_SAMPLES_PER_COURSE", 4)
+    for number in range(1, 11):
+        material(
+            config, f"Lectures/Lecture{number:02d}/slides.txt", f"Topic number {number}"
+        )
+        material(
+            config,
+            f"Lectures/Lecture{number:02d}/slides_v2.txt",
+            f"Revision number {number}",
+        )
+    profile = build_course_profiles(config)[0]
+    assert [sample.relative_path.parent.name for sample in profile.samples] == [
+        "Lecture01",
+        "Lecture10",
+        "Lecture05",
+        "Lecture03",
+    ]
+    assert all(sample.relative_path.name == "slides.txt" for sample in profile.samples)
+
+
+def test_reference_profiles_skip_near_redundant_lecture_topics(config):
+    topic = (
+        "spectrometer diffraction absorption wavelength refractive prism nitrogen detector "
+        "amplitude polarization dispersion emission intensity mercury calibration alignment "
+        "frequency density photons wavelength aperture grating chromatic spectrum"
+    )
+    material(config, "Lectures/Lecture01/slides.txt", topic)
+    material(
+        config,
+        "Lectures/Lecture02/slides.txt",
+        "histogram quantiles skewed residuals fitting",
+    )
+    material(config, "Lectures/Lecture03/transcript.txt", topic + " spectroscopy")
+    profile = build_course_profiles(config)[0]
+    assert profile.coverage.extracted_documents == 2
+    assert profile.coverage.redundant_lectures_excluded == 1
+    assert profile.coverage.duplicates_excluded == 0

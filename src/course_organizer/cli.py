@@ -349,7 +349,9 @@ def _print_pairs(
                 newly_complete += 1
         table.add_row(
             lecture.key.course,
-            str(lecture.key.number),
+            f"{lecture.key.number} · Part {lecture.key.part}"
+            if lecture.key.part
+            else str(lecture.key.number),
             Text(_pair_paths(lecture.existing_slides, lecture.proposed_slides)),
             Text(
                 _pair_paths(lecture.existing_transcripts, lecture.proposed_transcripts)
@@ -430,6 +432,13 @@ def scan(
         bool,
         typer.Option("--check-duplicates", help="Compare file contents using SHA-256."),
     ] = False,
+    version_materials: Annotated[
+        bool,
+        typer.Option(
+            "--version-materials",
+            help="Preserve distinct versions of numbered academic materials.",
+        ),
+    ] = False,
     version_homework: Annotated[
         bool,
         typer.Option(
@@ -448,7 +457,7 @@ def scan(
         bool,
         typer.Option(
             "--smart",
-            help="Enable local content recommendations, PDF inspection, SHA-256 duplicate checks, and homework versions.",
+            help="Enable local content recommendations, PDF inspection, SHA-256 duplicate checks, and academic material versions.",
         ),
     ] = False,
     show_pairs: Annotated[
@@ -471,6 +480,8 @@ def scan(
             inspect_content=inspect_content,
             check_duplicates=check_duplicates and not (interactive or smart),
             version_homework=version_homework and not (interactive or smart),
+            version_materials=version_materials and not (interactive or smart),
+            snapshot_versions=smart,
         )
         if smart:
             from course_organizer.smart import smart_scan
@@ -500,6 +511,7 @@ def scan(
             write=typer.echo,
             check_duplicates=check_duplicates,
             version_homework=version_homework,
+            version_materials=version_materials,
         )
 
     table = Table(title=f"Organization Preview · {config.active_quarter}")
@@ -520,6 +532,8 @@ def scan(
             material = classification.material_type.value
             if classification.material_number is not None:
                 material += f" #{classification.material_number}"
+            if classification.lecture_part is not None:
+                material += f" · Part {classification.lecture_part}"
         status_lines = [entry.status.value]
         if entry.explanation != "Classification complete.":
             status_lines.append(entry.explanation)
@@ -622,6 +636,13 @@ def organize(
         bool,
         typer.Option("--check-duplicates", help="Compare file contents using SHA-256."),
     ] = False,
+    version_materials: Annotated[
+        bool,
+        typer.Option(
+            "--version-materials",
+            help="Preserve distinct versions of numbered academic materials.",
+        ),
+    ] = False,
     version_homework: Annotated[
         bool,
         typer.Option(
@@ -644,7 +665,7 @@ def organize(
         bool,
         typer.Option(
             "--smart",
-            help="Enable local content recommendations, PDF inspection, SHA-256 duplicate checks, and homework versions.",
+            help="Enable local content recommendations, PDF inspection, SHA-256 duplicate checks, and academic material versions.",
         ),
     ] = False,
     show_pairs: Annotated[
@@ -670,6 +691,8 @@ def organize(
             inspect_content=inspect_content,
             check_duplicates=check_duplicates and not (interactive or smart),
             version_homework=version_homework and not (interactive or smart),
+            version_materials=version_materials and not (interactive or smart),
+            snapshot_versions=smart,
         )
         if smart:
             from course_organizer.smart import smart_scan
@@ -691,6 +714,7 @@ def organize(
                 cancel_on_stop=True,
                 check_duplicates=check_duplicates,
                 version_homework=version_homework,
+                version_materials=version_materials,
             )
         plan = build_plan(result, config)
         typer.echo(f"Organization plan · {plan.settings.quarter}")
@@ -720,7 +744,7 @@ def organize(
                 entry.duplicate_evidence, plan.source_directory, entry.explanation
             ):
                 typer.echo(f"  {safe_terminal_text(detail) if smart else detail}")
-        if check_duplicates or version_homework or smart:
+        if check_duplicates or version_homework or version_materials or smart:
             typer.echo(f"Duplicate: {result.summary.counts[ScanStatus.DUPLICATE]}")
         if show_pairs:
             _print_pairs(

@@ -80,6 +80,7 @@ class RecommendationField(StrEnum):
     COURSE = "course"
     MATERIAL_TYPE = "material_type"
     MATERIAL_NUMBER = "material_number"
+    LECTURE_PART = "lecture_part"
 
 
 class CourseEvidenceSource(StrEnum):
@@ -552,6 +553,15 @@ class RecommendationEngine:
             )
 
         unresolved = []
+        if len(material.lecture_parts) > 1:
+            unresolved.append(RecommendationField.LECTURE_PART)
+            conflicts.append(
+                RecommendationConflict(
+                    RecommendationField.LECTURE_PART,
+                    material.lecture_parts,
+                    "Multiple explicit lecture parts identify the same document.",
+                )
+            )
         if course is None:
             unresolved.append(RecommendationField.COURSE)
         if kind is None:
@@ -590,6 +600,13 @@ class RecommendationEngine:
                     course_code=course,
                     material_type=kind,
                     material_number=number,
+                    lecture_part=material.lecture_part
+                    if kind in {MaterialType.LECTURE, MaterialType.TRANSCRIPT}
+                    and number == material.material_number
+                    else original.lecture_part
+                    if kind is original.material_type
+                    and number == original.material_number
+                    else None,
                     complete=True,
                     explanation=None,
                 )

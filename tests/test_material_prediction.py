@@ -343,3 +343,71 @@ def test_local_read_only_processing(
     assert list(tmp_path.iterdir()) == [path]
     assert not caplog.records
     assert "Dimension of the kernel" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    ("heading", "kind", "number"),
+    [
+        ("Assignment: Five", Kind.HOMEWORK, 5),
+        ("Asst.\nNo. IV", Kind.HOMEWORK, 4),
+        ("Problem Set XII", Kind.HOMEWORK, 12),
+        ("Worksheet Two", Kind.HOMEWORK, 2),
+        ("Midterm Exam II", Kind.EXAM, 2),
+        ("Final Exam", Kind.EXAM, None),
+        ("Mock Midterm III", Kind.PRACTICE_EXAM, 3),
+        ("Review for Midterm II", Kind.STUDY_GUIDE, None),
+        ("Answers to Exam II", Kind.EXAM_SOLUTIONS, 2),
+        ("Homework Solutions III", Kind.HOMEWORK_SOLUTIONS, 3),
+        ("Lecture Notes: Estimating Error", Kind.HANDOUT, None),
+    ],
+)
+def test_refined_document_titles(heading, kind, number):
+    result = predict_material("VEXA127 download (17).pdf", document(heading))
+    assert result.material_type is kind
+    assert result.material_number == number
+
+
+def test_numbered_midterm_overrides_generic_homework_download_label():
+    result = predict_material(
+        "VEXA127 homework (17).pdf",
+        document(f"Midterm II\n{EXAM_RULES}\n{TASKS}\nHomework 4"),
+    )
+    assert result.material_type is Kind.EXAM
+    assert result.material_number == 2
+    assert not result.conflicts
+
+
+def test_bounded_fallback_recovers_a_title_from_later_sampled_pdf_pages():
+    pages = [
+        "Department",
+        "Course policies",
+        "Accessibility",
+        "Notation",
+        "Preface",
+        "Problem Set\nNo. VII",
+        TASKS,
+        "Problem Set\nNo. VII",
+    ]
+    starts = []
+    text = ""
+    for page in pages:
+        starts.append(len(text))
+        text += page + "\n"
+    result = predict_material(
+        "download (9).pdf",
+        ExtractionResult(
+            ExtractionStatus.SUCCESS,
+            DocumentFormat.PDF,
+            text,
+            page_starts=tuple(starts),
+            inspected_pages=tuple(range(1, len(pages) + 1)),
+        ),
+    )
+    assert result.material_type is Kind.HOMEWORK
+    assert result.material_number == 7
+
+
+def test_questions_without_category_evidence_abstain():
+    result = predict_material("download (4).pdf", document(TASKS))
+    assert result.material_type is None
+    assert result.material_number is None

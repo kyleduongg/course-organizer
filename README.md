@@ -913,7 +913,31 @@ newly complete pairs for DSC140A Lectures 2 and 8. The final dry run excludes
 the duplicate Lecture 2 slide while counting the existing copy. The two
 different incoming Lecture 3 slide files collide, so Lecture 3 requires review.
 
-## Homework versions
+## Academic material versions
+
+Use `--version-materials` with `scan` or `organize` to preserve distinct
+versions of lecture slides, transcripts, homework, homework solutions, exams,
+practice exams, and exam solutions. `--smart` enables the same behavior.
+
+```bash
+uv run course-organizer scan /path/to/source --version-materials --show-pairs
+uv run course-organizer organize /path/to/source --version-materials --dry-run
+```
+
+Each quarter, course, numbered material, category, and extension has its own
+sequence. Explicit lecture parts also have separate sequences. For example,
+Lecture 03 Part 1 starts at `Lectures/Lecture03/slides_part01.pdf` and a distinct
+revision goes to `slides_part01_v2.pdf`. Lecture 03 Part 2 starts at
+`slides_part02.pdf`. Pairing reports match slides and transcripts by lecture
+and part, treating revisions in a single extension as one role.
+
+An existing version with the same SHA-256 keeps matching incoming files in
+the source directory. For identical incoming lecture or exam material with no
+organized copy, the first eligible file in source-relative path order represents
+the group and the remaining copies stay in place. Matches across different
+destinations appear as evidence and each destination remains eligible.
+
+### Homework compatibility
 
 Use `--version-homework` with `scan` or `organize` to keep distinct revisions of
 homework assignments and solutions. The flag automatically performs SHA-256
@@ -941,8 +965,8 @@ uv run course-organizer organize /path/to/source --recursive --inspect-content -
 - Every identical incoming copy stays in place, even if none is organized yet.
   A match to an existing version also stays in place, and the preview shows
   the matching version's path. Homework and solutions are compared separately,
-  as are different extensions. Other material types retain their regular
-  collision behavior.
+  as are different extensions. `--version-homework` applies version allocation
+  to homework assignments and solutions.
 - Scan and dry run are read-only. Organization prints the exact destination
   and allocation explanation before terminal approval. The approved path stays
   fixed. If a destination becomes occupied or the relevant version inventory
@@ -1024,8 +1048,8 @@ recommended fields, provisional standardized destination, available similarity
 rankings, and material evidence. It also reports open fields, conflicts, and
 extraction limitations. It performs no review or writes.
 
-`--smart` includes bounded content analysis, duplicate checks, and homework
-versioning. `--inspect-content` explicitly requests the legacy PDF pre-pass,
+`--smart` includes bounded content analysis, duplicate checks, and academic
+material versioning. `--inspect-content` explicitly requests the legacy PDF pre-pass,
 whose results smart analysis can reuse. `--recursive` and `--show-pairs` remain
 independent. The individual options and legacy manual review keep their
 behavior when `--smart` is omitted.
@@ -1055,14 +1079,17 @@ input per invocation. The per-file limits are 50 MiB for PDFs and 20 MiB for
 text and Markdown. The aggregate increase from 96 MiB accommodates three PDFs
 at the new cap or five around 29 MiB. Each attempt counts its input size once.
 A later smaller file can still fit after a large file is skipped. Explicit
-legacy pre-inspection and duplicate and homework hashing have separate workflows.
+legacy pre-inspection and duplicate and version hashing have separate workflows.
 
 Explicit registered course evidence from the filename, sampled text, legacy
 inspection, and metadata takes precedence over course similarity. Competing
 explicit courses require review. For material, numbered title headings are strong
 evidence. A reliable filename number can fill a gap for its own material type.
-Different explicit numbers remain open. The bounded PDF sample includes early
-pages for title and publication details, body pages, and back matter. Book
+Different explicit numbers remain open. The classifier checks title lines and
+PDF metadata, recognizes spelled-out and Roman numerals in material headings,
+and checks later sampled page headings when the first pass is incomplete.
+The bounded PDF sample includes early pages for title and publication details,
+body pages, and back matter. Book
 recognition uses multiple complementary signals such as publication information,
 prefaces, contents, and chapter structure.
 
@@ -1070,7 +1097,8 @@ With no explicit course, similarity first compares the candidate with course
 centroids. Up to 16 distinct sampled passages can add evidence based on both
 centroid and individual reference document matches. A close result can be
 resolved when at least two distinct passages decisively support the centroid
-leader using distinctive vocabulary. Passages decisively supporting different
+leader using distinctive vocabulary. A close leader can also be corroborated
+by a unique textbook citation. Passages decisively supporting different
 courses trigger abstention. Similarity scores are heuristic, and sparse profiles,
 mixed topics, or missing text can leave the course open.
 
@@ -1144,10 +1172,11 @@ Markdown up to 20 MiB. Text extraction reads up to 1 MiB. Extraction returns
 up to 200,000 characters. A long PDF sample uses the first five pages, five
 distributed body pages, and the last two pages. Legacy PDF inspection retains
 its separate 20 MiB and three-page limits. Reference builds inspect up to 12
-courses, consider up to 256 entries per category and 24 documents per course,
-and sample categories in round-robin order. Each course can use up to 32 MiB of
-reference input and keep up to eight samples of 12,000 characters each. The
-course budget can exclude a PDF that would fit the candidate limit. Similarity fits a candidate-specific model with up to
-16,000 vocabulary terms. A large batch still needs its own aggregate work
-budget. In-process PDF parsing can exceed the input bounds in decoded memory
+courses and consider up to 256 entries per category and 36 documents per course.
+The 96 MiB per-course input budget can accommodate multiple large PDFs. The
+16-sample limit retains up to 192,000 characters per course, with room for a
+mix of categories and lecture topics. Sampling rotates through categories,
+spreads across lecture numbers before revisiting a number, and skips near-
+redundant lecture text. The similarity model keeps a vocabulary of up to 16,000
+terms. In-process PDF parsing can exceed the input bounds in decoded memory
 and CPU time, and reads may update filesystem access times.

@@ -31,6 +31,7 @@ from course_organizer.manual import (
     ReviewStopped,
     parse_review_number,
 )
+from course_organizer.naming import generate_destination
 from course_organizer.recommendation import (
     RecommendationField as Field,
 )
@@ -41,6 +42,11 @@ from course_organizer.recommendation import (
     RecommendationStatus as Status,
 )
 from course_organizer.terminal import safe_terminal_text
+from course_organizer.versioning import (
+    VersionInventory,
+    material_family,
+    snapshot_inventory,
+)
 
 
 class ReviewStatus(StrEnum):
@@ -60,6 +66,8 @@ class AcceptedClassification:
     classification: ClassificationResult
     corrections: ManualDecision
     sha256: str
+    approved_destination: Path | None = None
+    destination_inventory: VersionInventory | None = None
 
 
 @dataclass(frozen=True)
@@ -86,10 +94,17 @@ def _brief(value: str) -> str:
     return value if len(value) <= 160 else value[:157] + "..."
 
 
-def _label(course: str | None, kind: MaterialType | None, number: int | None) -> str:
+def _label(
+    course: str | None,
+    kind: MaterialType | None,
+    number: int | None,
+    part: int | None = None,
+) -> str:
     category = kind.value if kind and kind is not MaterialType.UNKNOWN else "—"
-    return f"{course or '—'} · {category}" + (
-        f" #{number}" if number is not None else ""
+    return (
+        f"{course or '—'} · {category}"
+        + (f" #{number}" if number is not None else "")
+        + (f" · Part {part}" if part is not None else "")
     )
 
 
@@ -167,9 +182,13 @@ def show_recommendation_summary(
         lines = [
             "Original: "
             + _label(
-                original.course_code, original.material_type, original.material_number
+                original.course_code,
+                original.material_type,
+                original.material_number,
+                original.lecture_part,
             ),
-            "Recommended: " + _label(course, kind, number),
+            "Recommended: "
+            + _label(course, kind, number, result.material_prediction.lecture_part),
         ]
         if target is not None:
             lines.append(f"Provisional destination: {target}")
@@ -234,7 +253,7 @@ def show_recommendation(result: RecommendationResult, console: Console) -> None:
     original = result.original_classification
     write(f"File: {original.original_filename}")
     write(
-        f"Original classification: {_label(original.course_code, original.material_type, original.material_number)}"
+        f"Original classification: {_label(original.course_code, original.material_type, original.material_number, original.lecture_part)}"
     )
     write(f"Recommended course: {result.recommended_course or 'Unresolved'}")
     kind = result.recommended_material_type
@@ -292,6 +311,7 @@ def _record(
     result: RecommendationResult,
     classification: ClassificationResult,
     corrections: ManualDecision,
+    config: Config,
 ) -> ReviewDecision:
     path, snapshot = result.candidate_path, result.candidate_identity
     digest = result.candidate_content_identity
@@ -313,13 +333,28 @@ def _record(
             recommendation_status=Status.CANDIDATE_CHANGED,
             explanation="Candidate could not be verified. Run fresh analysis.",
         )
+    proposal = generate_destination(classification, config, resolve_symlinks=False)
+    family = material_family(classification, config, proposal)
+    try:
+        inventory = snapshot_inventory(family, config) if family else None
+    except OSError as exc:
+        return replace(
+            decision,
+            explanation=f"Destination could not be verified. Scan again. {exc}",
+        )
     return replace(
         decision,
         status=ReviewStatus.EDITED
         if corrections != ManualDecision()
         else ReviewStatus.ACCEPTED,
         accepted=AcceptedClassification(
-            path, snapshot, classification, corrections, digest
+            path,
+            snapshot,
+            classification,
+            corrections,
+            digest,
+            proposal.absolute_destination,
+            inventory,
         ),
     )
 
@@ -347,6 +382,9 @@ def _edit(
         else None,
         complete=False,
         explanation=None,
+        lecture_part=result.material_prediction.lecture_part
+        if not conflicts.intersection({Field.MATERIAL_TYPE, Field.MATERIAL_NUMBER})
+        else None,
     )
     corrections = ManualDecision()
     courses = tuple(config.courses)
@@ -360,7 +398,12 @@ def _edit(
     )
     while True:
         write(
-            _label(current.course_code, current.material_type, current.material_number)
+            _label(
+                current.course_code,
+                current.material_type,
+                current.material_number,
+                current.lecture_part,
+            )
         )
         reasons = _validate(current, config)
         if (
@@ -370,10 +413,17 @@ def _edit(
             and current.material_number is None
         ):
             reasons += ("Resolve the conflicting material number.",)
+        if (
+            Field.LECTURE_PART in conflicts
+            and current.material_type in {MaterialType.LECTURE, MaterialType.TRANSCRIPT}
+            and current.lecture_part is None
+            and corrections.lecture_part is None
+        ):
+            reasons += ("Resolve the conflicting lecture part.",)
         if reasons:
             write(" ".join(reasons))
         command, _, value = ask(
-            "Edit [course N, type N, number N, save, Enter to go back, q to cancel review] "
+            "Edit [course N, type N, number N, part N, save, Enter to go back, q to cancel review] "
         ).partition(" ")
         value = value.strip()
         if not command:
@@ -397,8 +447,12 @@ def _edit(
                 continue
             kind = MATERIAL_TYPES[selection - 1]
             if kind is not current.material_type:
-                current = replace(current, material_type=kind, material_number=None)
-                corrections = replace(corrections, material_number=None)
+                current = replace(
+                    current, material_type=kind, material_number=None, lecture_part=None
+                )
+                corrections = replace(
+                    corrections, material_number=None, lecture_part=None
+                )
             corrections = replace(corrections, material_type=kind)
         elif command == "number":
             if not _uses_number(current.material_type):
@@ -408,8 +462,27 @@ def _edit(
             if number is None:
                 write(f"Enter a positive integer from 1 to {MAX_MATERIAL_NUMBER}.")
                 continue
-            current = replace(current, material_number=number)
-            corrections = replace(corrections, material_number=number)
+            current = replace(current, material_number=number, lecture_part=None)
+            corrections = replace(
+                corrections, material_number=number, lecture_part=None
+            )
+        elif command == "part":
+            if current.material_type not in {
+                MaterialType.LECTURE,
+                MaterialType.TRANSCRIPT,
+            }:
+                write("Select a lecture or transcript first.")
+                continue
+            part = (
+                0 if value == "0" else parse_review_number(value, MAX_MATERIAL_NUMBER)
+            )
+            if part is None:
+                write(
+                    f"Enter a part from 1 to {MAX_MATERIAL_NUMBER}, or 0 for no part."
+                )
+                continue
+            current = replace(current, lecture_part=part or None)
+            corrections = replace(corrections, lecture_part=part)
         else:
             write("Enter a listed edit command.")
 
@@ -461,7 +534,7 @@ def review_recommendations(
         index: int, classification: ClassificationResult, corrections: ManualDecision
     ) -> None:
         decision = _record(
-            decisions[index], results[index], classification, corrections
+            decisions[index], results[index], classification, corrections, config
         )
         decisions[index] = decision
         write(f"#{index + 1} · {decision.explanation or decision.status.value}")

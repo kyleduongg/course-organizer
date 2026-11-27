@@ -43,11 +43,11 @@ from course_organizer.scanner import (
 )
 from course_organizer.versioning import (
     ExistingVersion,
-    HomeworkFamily,
+    MaterialFamily,
     VersionDecision,
     VersionInventory,
     VersionStatus,
-    homework_family,
+    material_family,
     verify_inventory,
 )
 
@@ -253,7 +253,7 @@ def _validate_entry(plan: OrganizationPlan, entry: ScanEntry, config: Config) ->
     proposal = generate_destination(classification, config, resolve_symlinks=False)
     decision = entry.version_decision
     if decision is not None:
-        family = homework_family(classification, config, proposal)
+        family = material_family(classification, config, proposal)
         version = decision.version
         if (
             family is None
@@ -282,7 +282,7 @@ def _validate_entry(plan: OrganizationPlan, entry: ScanEntry, config: Config) ->
             != decision.destination.relative_to(config.destination)
         ):
             raise UnapprovedDestination(
-                "Homework destination does not agree with the approved version allocation."
+                f"{family.label.capitalize() if family else 'Material'} destination does not agree with the approved version allocation."
             )
         return
     if (
@@ -308,7 +308,7 @@ def _move_one(
     entry: ScanEntry,
     journal: Journal,
     cancelled: Callable[[], bool],
-    moved_versions: dict[HomeworkFamily, VersionInventory],
+    moved_versions: dict[MaterialFamily, VersionInventory],
 ) -> tuple[OperationResult, str | None]:
     identity = entry.source_identity
     source = entry.source_path
@@ -368,7 +368,7 @@ def _move_one(
                 )
             if decision is not None and digest != decision.sha256:
                 raise OSError(
-                    "Source no longer matches the approved homework content. Scan again."
+                    f"Source no longer matches the approved {decision.family.label} content. Scan again."
                 )
             os.fsync(source_fd)
             if identity_at(source_parent, source.name) != identity:
@@ -548,7 +548,7 @@ def execute_plan(
 ) -> BatchResult:
     """Execute an explicitly approved plan. An uncertain outcome stops the batch."""
     results: list[OperationResult] = []
-    moved_versions: dict[HomeworkFamily, VersionInventory] = {}
+    moved_versions: dict[MaterialFamily, VersionInventory] = {}
     stopped = None
     try:
         if any(entry.status is ScanStatus.READY for entry in plan.entries):

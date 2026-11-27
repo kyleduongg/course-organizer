@@ -29,7 +29,6 @@ from course_organizer.scanner import (
     ScanStatus,
     apply_accepted_classification,
     finalize_scan,
-    propose_destination,
 )
 
 MAX_BATCH_CANDIDATES = 24
@@ -64,6 +63,8 @@ def _hold(
         relative_destination=None,
         absolute_destination=None,
         destination_occupied=False,
+        destination_issue=None,
+        scanned_inventory=None,
     )
 
 
@@ -104,12 +105,7 @@ def smart_scan(
         ):
             evidence = entry.automatic_evidence
             if evidence and evidence.classification.complete:
-                # Refresh provisional collisions before checking the final set of targets.
-                entries[index] = propose_destination(
-                    replace(entry, explanation=evidence.explanation),
-                    evidence.classification,
-                    config,
-                )
+                continue
             elif file_format is None:
                 entries[index] = _hold(
                     entry,
@@ -192,5 +188,6 @@ def smart_scan(
         scan.summary.files_examined,
         duplicate_config=config,
         version_config=config,
+        version_materials=True,
     )
     return replace(finalized, root_identity=scan.root_identity)

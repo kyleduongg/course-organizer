@@ -94,13 +94,18 @@ def generate_destination(
         MaterialType.EXAM: ("Exams", "Exam", "exam"),
     }
     number = result.material_number
+    part = result.lecture_part
+    if part is not None and (
+        kind not in LECTURE_ROLE_STEMS or type(part) is not int or not 1 <= part <= 999
+    ):
+        return unavailable("Invalid lecture part.")
     if kind in LECTURE_ROLE_STEMS:
         if number is None or number <= 0:
             return unavailable("A reliable positive material number is required.")
         tail = Path(
             LECTURES_DIRECTORY,
             lecture_directory_name(number),
-            LECTURE_ROLE_STEMS[kind] + extension,
+            LECTURE_ROLE_STEMS[kind] + (f"_part{part:02d}" if part else "") + extension,
         )
     elif kind in numbered:
         if number is None or number <= 0:
@@ -113,6 +118,7 @@ def generate_destination(
         directories = {
             MaterialType.FLASHCARDS: "Flashcards",
             MaterialType.PROJECT: "Projects",
+            MaterialType.HANDOUT: "Handouts",
             MaterialType.TEXTBOOK: "Textbooks",
             MaterialType.STUDY_GUIDE: "StudyGuides",
         }

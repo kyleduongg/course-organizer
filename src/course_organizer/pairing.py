@@ -31,6 +31,7 @@ from course_organizer.scanner import (
     _is_link,
     _source_directory,
 )
+from course_organizer.versioning import VersionStatus, material_family
 
 
 class PairingStatus(str, Enum):
@@ -45,6 +46,7 @@ class LectureKey:
     quarter: str
     course: str
     number: int
+    part: int = 0
 
 
 @dataclass(frozen=True)
@@ -79,8 +81,8 @@ class LecturePair:
     def existing_status(self) -> PairingStatus | None:
         if self.existing_slides or self.existing_transcripts or self.issues:
             return self._status(
-                len(self.existing_slides),
-                len(self.existing_transcripts),
+                len({path.suffix.casefold() for path in self.existing_slides}),
+                len({path.suffix.casefold() for path in self.existing_transcripts}),
                 bool(self.issues),
             )
         return None
@@ -88,8 +90,18 @@ class LecturePair:
     @property
     def projected_status(self) -> PairingStatus:
         return self._status(
-            len(self.existing_slides) + len(self.proposed_slides),
-            len(self.existing_transcripts) + len(self.proposed_transcripts),
+            len(
+                {
+                    path.suffix.casefold()
+                    for path in (*self.existing_slides, *self.proposed_slides)
+                }
+            ),
+            len(
+                {
+                    path.suffix.casefold()
+                    for path in (*self.existing_transcripts, *self.proposed_transcripts)
+                }
+            ),
             bool(self.issues or self.projection_issues)
             or any(entry.status is not ScanStatus.DUPLICATE for entry in self.excluded),
         )
@@ -147,7 +159,7 @@ def _check_file(path: Path, info: os.stat_result) -> None:
         raise OSError("File is not readable.")
 
 
-def _inventory_lecture(key: LectureKey, folders: list[Path]) -> LecturePair | None:
+def _inventory_lecture(key: LectureKey, folders: list[Path]) -> tuple[LecturePair, ...]:
     canonical = lecture_directory_name(key.number)
     folder = folders[0]
     issues: list[InventoryIssue] = []
@@ -159,36 +171,52 @@ def _inventory_lecture(key: LectureKey, folders: list[Path]) -> LecturePair | No
     elif folder.name != canonical:
         issues.append(InventoryIssue(folder, "Nonstandard lecture directory casing."))
     if issues:
-        return LecturePair(key, issues=tuple(issues))
+        return (LecturePair(key, issues=tuple(issues)),)
 
-    slides: list[Path] = []
-    transcripts: list[Path] = []
+    roles: dict[int, dict[str, list[Path]]] = defaultdict(lambda: defaultdict(list))
+    part_issues: dict[int, list[InventoryIssue]] = defaultdict(list)
     try:
         children = _checked_children(folder)
     except (OSError, ScanError) as exc:
-        return LecturePair(key, issues=(InventoryIssue(folder, str(exc)),))
+        return (LecturePair(key, issues=(InventoryIssue(folder, str(exc)),)),)
     for path in children:
-        stem = path.stem.casefold()
-        if stem not in LECTURE_ROLE_STEMS.values():
+        match = re.fullmatch(
+            r"(slides|transcript)(?:_part(0[1-9]|[1-9][0-9]{1,2}))?(?:_v([2-9]|[1-9][0-9]+))?",
+            path.stem.casefold(),
+        )
+        if match is None:
             continue
+        role, part_text, _ = match.groups()
+        part = int(part_text or 0)
         try:
             info = path.lstat()
             if not _visible(info):
                 continue
             _check_file(path, info)
         except OSError as exc:
-            issues.append(InventoryIssue(path, str(exc)))
+            part_issues[part].append(InventoryIssue(path, str(exc)))
             continue
-        candidates = (
-            slides if stem == LECTURE_ROLE_STEMS[MaterialType.LECTURE] else transcripts
+        roles[part][role].append(path)
+    pairs = []
+    for part in sorted(roles.keys() | part_issues.keys()):
+        slides = roles[part]["slides"]
+        transcripts = roles[part]["transcript"]
+        for paths, role in ((slides, "slide"), (transcripts, "transcript")):
+            if len({path.suffix.casefold() for path in paths}) > 1 or len(
+                {path.name.casefold() for path in paths}
+            ) < len(paths):
+                part_issues[part].append(
+                    InventoryIssue(folder, f"Multiple {role} candidates.")
+                )
+        pairs.append(
+            LecturePair(
+                replace(key, part=part),
+                tuple(slides),
+                tuple(transcripts),
+                issues=tuple(part_issues[part]),
+            )
         )
-        candidates.append(path)
-    for candidates, role in ((slides, "slide"), (transcripts, "transcript")):
-        if len(candidates) > 1:
-            issues.append(InventoryIssue(folder, f"Multiple {role} candidates."))
-    if slides or transcripts or issues:
-        return LecturePair(key, tuple(slides), tuple(transcripts), issues=tuple(issues))
-    return None
+    return tuple(pairs)
 
 
 def inventory_lectures(
@@ -247,9 +275,9 @@ def inventory_lectures(
             ):
                 folders[number].append(child)
         for number, matches in sorted(folders.items()):
-            lecture = _inventory_lecture(LectureKey(quarter, code, number), matches)
-            if lecture is not None:
-                lectures.append(lecture)
+            lectures.extend(
+                _inventory_lecture(LectureKey(quarter, code, number), matches)
+            )
     return PairingReport(quarter, tuple(lectures), tuple(issues))
 
 
@@ -272,7 +300,12 @@ def project_lectures(config: Config, entries: tuple[ScanEntry, ...]) -> PairingR
         ):
             continue
         assert result.course_code is not None
-        key = LectureKey(report.quarter, result.course_code, result.material_number)
+        key = LectureKey(
+            report.quarter,
+            result.course_code,
+            result.material_number,
+            result.lecture_part or 0,
+        )
         lecture = lectures.get(key)
         if lecture is None:
             scope_issues = tuple(
@@ -284,10 +317,25 @@ def project_lectures(config: Config, entries: tuple[ScanEntry, ...]) -> PairingR
         else:
             expected = generate_destination(result, config, resolve_symlinks=False)
             target = entry.absolute_destination
+            approved = expected.absolute_destination
+            decision = entry.version_decision
+            if decision is not None:
+                family = material_family(result, config, expected)
+                approved = (
+                    family.destination_for(decision.version)
+                    if family is not None
+                    and family == decision.family
+                    and decision.status is VersionStatus.ALLOCATED
+                    and decision.version is not None
+                    and decision.source.path == entry.source_path
+                    and decision.source.identity == entry.source_identity
+                    and decision.destination == target
+                    else None
+                )
             if (
                 target is None
-                or target != expected.absolute_destination
-                or entry.relative_destination != expected.relative_destination
+                or target != approved
+                or entry.relative_destination != target.relative_to(config.destination)
             ):
                 issue = InventoryIssue(
                     entry.source_path, "Cannot verify the proposed lecture destination."

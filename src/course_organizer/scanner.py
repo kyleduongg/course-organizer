@@ -1,5 +1,7 @@
 """Read-only directory scanning and destination checks."""
 
+from __future__ import annotations
+
 import os
 import stat
 from collections import Counter, defaultdict
@@ -37,12 +39,16 @@ from course_organizer.filesystem import (
 from course_organizer.hashing import regular_identity
 from course_organizer.naming import generate_destination
 from course_organizer.versioning import (
-    HomeworkFamily,
+    HOMEWORK_TYPES,
+    MaterialFamily,
     VersionDecision,
+    VersionInventory,
     VersionSource,
     VersionStatus,
-    homework_family,
+    material_family,
     plan_family,
+    snapshot_inventory,
+    verify_inventory,
 )
 
 if TYPE_CHECKING:
@@ -81,6 +87,8 @@ class ScanEntry:
     version_decision: VersionDecision | None = None
     approved_content_digest: str | None = None
     provisional_destination: Path | None = None
+    destination_issue: _DestinationIssue | None = None
+    scanned_inventory: VersionInventory | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +105,7 @@ class ScanResult:
     root_identity: tuple[int, int] | None = None
     check_duplicates: bool = False
     version_homework: bool = False
+    version_materials: bool = False
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -139,6 +148,7 @@ class _DestinationIssue(NamedTuple):
     status: ScanStatus
     explanation: str
     occupant: Path | None = None
+    identities: tuple[tuple[Path, FileIdentity], ...] = ()
 
 
 def _destination_issue(root: Path, relative: Path) -> _DestinationIssue | None:
@@ -170,6 +180,10 @@ def _destination_issue(root: Path, relative: Path) -> _DestinationIssue | None:
                     ScanStatus.COLLISION,
                     f"Destination is already occupied in {parent}.",
                     matches[0] if len(matches) == 1 else None,
+                    tuple(
+                        (path, FileIdentity.from_stat(path.lstat()))
+                        for path in sorted(matches)
+                    ),
                 )
             if len(matches) > 1:
                 return _DestinationIssue(
@@ -252,9 +266,15 @@ def propose_destination(
         explanation = proposal.explanation or "Cannot generate a safe destination."
     else:
         issue = _destination_issue(config.destination, relative)
-        status, explanation, _ = issue or _DestinationIssue(
-            ScanStatus.READY, entry.explanation
-        )
+        if relative == entry.relative_destination and issue != entry.destination_issue:
+            status, explanation = (
+                ScanStatus.ERROR,
+                "Destination changed since scanning. Scan again.",
+            )
+        else:
+            status, explanation = (
+                issue or _DestinationIssue(ScanStatus.READY, entry.explanation)
+            )[:2]
     return replace(
         entry,
         classification=classification,
@@ -263,6 +283,10 @@ def propose_destination(
         relative_destination=relative if status is not ScanStatus.ERROR else None,
         absolute_destination=absolute if status is not ScanStatus.ERROR else None,
         destination_occupied=issue is not None and issue.status is ScanStatus.COLLISION,
+        destination_issue=issue,
+        scanned_inventory=entry.scanned_inventory
+        if relative == entry.relative_destination
+        else None,
     )
 
 
@@ -299,7 +323,7 @@ def review_source_issue(path: Path, root: Path, config: Config) -> str | None:
 
 
 def apply_accepted_classification(
-    entry: ScanEntry, accepted: "AcceptedClassification", config: Config, root: Path
+    entry: ScanEntry, accepted: AcceptedClassification, config: Config, root: Path
 ) -> ScanEntry:
     """Bind a reviewed classification to its scanned source and revalidate naming."""
     path = entry.source_path
@@ -342,6 +366,18 @@ def apply_accepted_classification(
                     raise OSError("Source changed after classification acceptance.")
             except OSError:
                 issue = "Source could not be verified after classification acceptance."
+    if issue is None and accepted.approved_destination is not None:
+        proposal = generate_destination(classification, config, resolve_symlinks=False)
+        family = material_family(classification, config, proposal)
+        try:
+            if proposal.absolute_destination != accepted.approved_destination:
+                raise OSError(
+                    "Destination no longer agrees with the accepted classification."
+                )
+            if family is not None and accepted.destination_inventory is not None:
+                verify_inventory(family, config, accepted.destination_inventory)
+        except OSError as exc:
+            issue = str(exc)
     if issue:
         return replace(
             entry,
@@ -357,10 +393,11 @@ def apply_accepted_classification(
             ("course", corrections.course_code),
             ("material type", corrections.material_type),
             ("material number", corrections.material_number),
+            ("lecture part", corrections.lecture_part),
         )
         if value is not None
     )
-    return propose_destination(
+    updated = propose_destination(
         replace(
             entry,
             explanation="Classification complete.",
@@ -370,6 +407,10 @@ def apply_accepted_classification(
         ),
         classification,
         config,
+    )
+    return replace(
+        updated,
+        scanned_inventory=updated.scanned_inventory or accepted.destination_inventory,
     )
 
 
@@ -381,6 +422,8 @@ def scan_directory(
     inspect_content: bool = False,
     check_duplicates: bool = False,
     version_homework: bool = False,
+    version_materials: bool = False,
+    snapshot_versions: bool = False,
 ) -> ScanResult:
     """Build a read-only snapshot for the active quarter."""
     try:
@@ -492,17 +535,45 @@ def scan_directory(
                     )
                 )
 
+    if snapshot_versions or version_materials or version_homework:
+        entries = [
+            _snapshot_entry(entry, config)
+            if snapshot_versions
+            or version_materials
+            or (
+                entry.classification is not None
+                and entry.classification.material_type in HOMEWORK_TYPES
+            )
+            else entry
+            for entry in entries
+        ]
     entries.sort(key=lambda entry: entry.source_path.relative_to(root).as_posix())
     return replace(
         finalize_scan(
             root,
             entries,
             files_examined,
-            duplicate_config=config if check_duplicates else None,
-            version_config=config if version_homework else None,
+            duplicate_config=config if check_duplicates or version_materials else None,
+            version_config=config if version_homework or version_materials else None,
+            version_materials=version_materials,
         ),
         root_identity=(root_info.st_dev, root_info.st_ino),
     )
+
+
+def _snapshot_entry(entry: ScanEntry, config: Config) -> ScanEntry:
+    if entry.classification is None or entry.absolute_destination is None:
+        return entry
+    proposal = generate_destination(
+        entry.classification, config, resolve_symlinks=False
+    )
+    family = material_family(entry.classification, config, proposal)
+    if family is None:
+        return entry
+    try:
+        return replace(entry, scanned_inventory=snapshot_inventory(family, config))
+    except OSError as exc:
+        return replace(entry, status=ScanStatus.ERROR, explanation=str(exc))
 
 
 def finalize_scan(
@@ -512,9 +583,32 @@ def finalize_scan(
     *,
     duplicate_config: Config | None = None,
     version_config: Config | None = None,
+    version_materials: bool = False,
 ) -> ScanResult:
     """Mark shared destinations and rebuild counts for the current proposals."""
-    families = _homework_proposals(entries, version_config) if version_config else {}
+    config = version_config or duplicate_config
+    if config is not None:
+        entries = [
+            replace(
+                entry,
+                status=ScanStatus.ERROR,
+                explanation="Destination changed since scanning. Scan again.",
+                duplicate_evidence=(),
+            )
+            if entry.relative_destination is not None
+            and entry.status
+            in {ScanStatus.READY, ScanStatus.COLLISION, ScanStatus.DUPLICATE}
+            and entry.version_decision is None
+            and _destination_issue(config.destination, entry.relative_destination)
+            != entry.destination_issue
+            else entry
+            for entry in entries
+        ]
+    families = (
+        _material_proposals(entries, version_config, version_materials)
+        if version_config
+        else {}
+    )
     version_sources = {source.path for group in families.values() for source in group}
     if duplicate_config is not None:
         entries = _apply_duplicate_checks(
@@ -536,6 +630,8 @@ def finalize_scan(
         for index, entry in enumerate(entries):
             if (
                 entry.source_path not in version_sources
+                and entry.status
+                in {ScanStatus.READY, ScanStatus.COLLISION, ScanStatus.DUPLICATE}
                 and entry.relative_destination is not None
                 and targets[str(entry.relative_destination).casefold()] > 1
             ):
@@ -548,7 +644,7 @@ def finalize_scan(
                     entry, status=ScanStatus.COLLISION, explanation=reason
                 )
     if version_config is not None:
-        entries = _apply_homework_versions(
+        entries = _apply_material_versions(
             root, entries, version_config, families, version_sources
         )
     counts = Counter(entry.status for entry in entries)
@@ -558,6 +654,7 @@ def finalize_scan(
         ScanSummary(files_examined, {status: counts[status] for status in ScanStatus}),
         check_duplicates=duplicate_config is not None,
         version_homework=version_config is not None,
+        version_materials=version_materials,
     )
 
 
@@ -638,7 +735,7 @@ def _apply_duplicate_checks(
             target = relative.as_posix().casefold()
             issue = occupied[target]
             identical, differs = group_results[target]
-            if target in changed_targets:
+            if target in changed_targets or issue != entry.destination_issue:
                 status, reason = (
                     ScanStatus.ERROR,
                     "Destination changed during comparison. Scan again.",
@@ -667,11 +764,13 @@ def _apply_duplicate_checks(
                         ScanStatus.DUPLICATE,
                         "Identical content is already present at the destination.",
                     )
-            elif status in {ScanStatus.COLLISION, ScanStatus.DUPLICATE}:
+            elif entry.destination_occupied:
                 status, reason = (
                     ScanStatus.ERROR,
                     "Previously observed destination conflict is no longer present. Scan again.",
                 )
+            elif status in {ScanStatus.COLLISION, ScanStatus.DUPLICATE}:
+                status, reason = ScanStatus.READY, "Classification complete."
             if target not in changed_targets and comparison.destination_differs:
                 reason += " Source and destination contents differ."
         updated.append(
@@ -685,14 +784,18 @@ def _apply_duplicate_checks(
     return updated
 
 
-def _homework_proposals(
-    entries: list[ScanEntry], config: Config
-) -> dict[HomeworkFamily, list[VersionSource]]:
-    families: dict[HomeworkFamily, list[VersionSource]] = defaultdict(list)
+def _material_proposals(
+    entries: list[ScanEntry], config: Config, version_materials: bool
+) -> dict[MaterialFamily, list[VersionSource]]:
+    families: dict[MaterialFamily, list[VersionSource]] = defaultdict(list)
     for entry in entries:
         classification = entry.classification
         if (
             classification is None
+            or (
+                not version_materials
+                and classification.material_type not in HOMEWORK_TYPES
+            )
             or entry.source_identity is None
             or entry.status
             not in {
@@ -704,7 +807,7 @@ def _homework_proposals(
         ):
             continue
         proposal = generate_destination(classification, config, resolve_symlinks=False)
-        family = homework_family(classification, config, proposal)
+        family = material_family(classification, config, proposal)
         if family is not None and (
             entry.absolute_destination == family.original_destination
             or entry.version_decision is not None
@@ -712,17 +815,20 @@ def _homework_proposals(
         ):
             families[family].append(
                 VersionSource(
-                    entry.source_path, entry.source_identity, entry.destination_occupied
+                    entry.source_path,
+                    entry.source_identity,
+                    entry.destination_occupied,
+                    entry.scanned_inventory,
                 )
             )
     return families
 
 
-def _apply_homework_versions(
+def _apply_material_versions(
     root: Path,
     entries: list[ScanEntry],
     config: Config,
-    families: dict[HomeworkFamily, list[VersionSource]],
+    families: dict[MaterialFamily, list[VersionSource]],
     version_sources: set[Path],
 ) -> list[ScanEntry]:
     reserved = {
@@ -754,20 +860,32 @@ def _apply_homework_versions(
         VersionStatus.CONFLICT: ScanStatus.COLLISION,
         VersionStatus.ERROR: ScanStatus.ERROR,
     }
+    proposed_paths = {
+        entry.source_path: entry.absolute_destination
+        for entry in entries
+        if entry.absolute_destination is not None
+    }
     updated = []
     for entry in entries:
         decision = decisions.get(entry.source_path)
         if decision is not None:
             evidence = tuple(
-                replace(item, matching_paths=paths)
+                replace(item, matching_paths=paths, explanation=description)
                 for item in entry.duplicate_evidence
-                if not item.verification_errors
-                and item.kind is MatchKind.SOURCE
-                and (
+                if not item.verification_errors and item.kind is MatchKind.SOURCE
+                for known, description in (
+                    (True, "Identical bytes targeting another destination."),
+                    (False, item.explanation),
+                )
+                if (
                     paths := tuple(
                         path
                         for path in item.matching_paths
-                        if path not in version_sources
+                        if (path in proposed_paths) == known
+                        and (
+                            path not in decisions
+                            or decisions[path].family != decision.family
+                        )
                     )
                 )
             )

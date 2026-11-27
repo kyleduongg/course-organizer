@@ -537,3 +537,90 @@ def test_interleaved_homework_revisions_and_undo(workspace, monkeypatch, at_clos
         assert source.read_bytes() == data
         assert not target.exists()
     assert existing.read_bytes() == b"existing revision"
+
+
+@pytest.mark.parametrize(
+    ("name", "target"),
+    [
+        ("lecture03", "Lectures/Lecture03/slides"),
+        ("lecture03 transcript", "Lectures/Lecture03/transcript"),
+        ("homework03", "Homework/Homework03/homework"),
+        ("homework03 solutions", "Homework/Homework03/solutions"),
+        ("exam03", "Exams/Exam03/exam"),
+        ("practice exam03", "Exams/Exam03/practice"),
+        ("exam03 solutions", "Exams/Exam03/solutions"),
+    ],
+)
+def test_version_materials_extends_the_existing_allocator(workspace, name, target):
+    inbox, config = workspace
+    first = write(inbox / f"DSC140A {name} (1).pdf", b"first version")
+    second = write(inbox / f"DSC140A {name} (2).pdf", b"second version")
+    result = scan_directory(inbox, config, version_materials=True)
+    assert [entry.source_path for entry in result.entries] == [first, second]
+    assert [entry.status for entry in result.entries] == [ScanStatus.READY] * 2
+    assert [entry.relative_destination.as_posix() for entry in result.entries] == [
+        f"fall2026/DSC140A/{target}.pdf",
+        f"fall2026/DSC140A/{target}_v2.pdf",
+    ]
+
+
+def test_parts_versions_pairing_and_exact_undo(workspace):
+    from course_organizer.pairing import (
+        PairingStatus,
+        inventory_lectures,
+        project_lectures,
+    )
+    from course_organizer.undo import UndoStatus, build_undo_plan, execute_undo
+
+    inbox, config = workspace
+    lecture = config.destination / "fall2026/DSC140A/Lectures/Lecture03"
+    existing = write(lecture / "SLIDES_PART01_V4.PDF", b"earlier revision")
+    inputs = {
+        "DSC140A Lecture 03 - Part 1 (3).pdf": b"part one revision",
+        "DSC140A Lecture 03 - Part 2.pdf": b"part two",
+        "DSC140A Lecture 03 - Part 1 transcript.txt": b"part one transcript",
+        "DSC140A Lecture 03 (4).pdf": b"unnumbered part",
+    }
+    for name, content in inputs.items():
+        write(inbox / name, content)
+    scan = scan_directory(inbox, config, version_materials=True)
+    assert {entry.absolute_destination.name for entry in scan.entries} == {
+        "slides_part01_v5.pdf",
+        "slides_part02.pdf",
+        "transcript_part01.txt",
+        "slides.pdf",
+    }
+    projected = {
+        p.key.part: p.projected_status
+        for p in project_lectures(config, scan.entries).lectures
+    }
+    assert projected == {
+        0: PairingStatus.MISSING_TRANSCRIPT,
+        1: PairingStatus.PAIRED,
+        2: PairingStatus.MISSING_TRANSCRIPT,
+    }
+    result = execute_plan(build_plan(scan, config))
+    assert result.counts()[OperationStatus.MOVED] == len(inputs)
+    assert {
+        p.key.part: p.existing_status for p in inventory_lectures(config).lectures
+    } == projected
+    undo = build_undo_plan()
+    assert undo is not None
+    assert [op.status for op in execute_undo(undo).operations] == [
+        UndoStatus.RESTORED
+    ] * len(inputs)
+    assert {p.name: p.read_bytes() for p in inbox.iterdir()} == inputs
+    assert list(lecture.iterdir()) == [existing]
+
+
+def test_identical_bytes_at_different_lecture_destinations_are_reported(workspace):
+    inbox, config = workspace
+    a = write(inbox / "DSC140A lecture3.pdf", b"co-listed content")
+    b = write(inbox / "COGS109 lecture3.pdf", a.read_bytes())
+    scan = scan_directory(inbox, config, version_materials=True)
+    assert all(entry.status is ScanStatus.READY for entry in scan.entries)
+    peers = {a: b, b: a}
+    for entry in scan.entries:
+        (evidence,) = entry.duplicate_evidence
+        assert evidence.matching_paths == (peers[entry.source_path],)
+        assert "another destination" in evidence.explanation

@@ -24,6 +24,7 @@ class MaterialType(str, Enum):
     TEXTBOOK = "Textbooks"
     SYLLABUS = "Syllabi"
     PROJECT = "Projects"
+    HANDOUT = "Handouts and lecture notes"
     UNKNOWN = "Unknown"
 
 
@@ -38,6 +39,7 @@ class ClassificationResult:
     extension: str
     complete: bool
     explanation: str | None
+    lecture_part: int | None = None
 
 
 NUMBER_REQUIRED_TYPES = frozenset(
@@ -103,6 +105,22 @@ def _number(text: str, pattern: str) -> int | None:
     return numbers.pop() if len(numbers) == 1 else None
 
 
+def explicit_lecture_parts(text: str, number: int | None) -> set[int]:
+    """Recognize a part marker attached to the selected lecture or transcript."""
+    if number is None:
+        return set()
+    return {
+        int(match[1])
+        for match in re.finditer(
+            rf"(?<![a-z0-9])(?:{LECTURE}|transcripts?)[ _:#-]*0*{number}"
+            r"(?:[ _|,:(–—-]+)(?:part|pt)[ ._#-]*([0-9]{1,3})(?![a-z0-9]|[./-][0-9]|\s+[0-9])",
+            text,
+            re.IGNORECASE,
+        )
+        if int(match[1]) > 0
+    }
+
+
 def classify(filename: str | Path, courses: Iterable[str]) -> ClassificationResult:
     """Classify a name using registered courses, without inspecting any path.
 
@@ -154,6 +172,7 @@ def classify(filename: str | Path, courses: Iterable[str]) -> ClassificationResu
             MaterialType.TRANSCRIPT,
         ),
         (_has(text, r"study\s+guide|review|cheat\s*sheet"), MaterialType.STUDY_GUIDE),
+        (_has(text, r"lecture\s+notes"), MaterialType.HANDOUT),
         (_has(text, r"textbooks?"), MaterialType.TEXTBOOK),
         (_has(text, r"syllabus|syllabi"), MaterialType.SYLLABUS),
         (homework, MaterialType.HOMEWORK),
@@ -175,6 +194,13 @@ def classify(filename: str | Path, courses: Iterable[str]) -> ClassificationResu
     )
     course = next(iter(detected)) if len(detected) == 1 else None
     reasons = classification_reasons(course, kind, number, extension)
+    lecture_parts = (
+        explicit_lecture_parts("".join(characters), number)
+        if kind in {MaterialType.LECTURE, MaterialType.TRANSCRIPT}
+        else set()
+    )
+    if len(lecture_parts) > 1:
+        reasons.append("Lecture part is ambiguous.")
     if len(detected) > 1:
         reasons[0] = (
             "Ambiguous registered courses: " + ", ".join(sorted(detected)) + "."
@@ -187,6 +213,7 @@ def classify(filename: str | Path, courses: Iterable[str]) -> ClassificationResu
         extension,
         not reasons,
         " ".join(reasons) or None,
+        next(iter(lecture_parts)) if len(lecture_parts) == 1 else None,
     )
 
 

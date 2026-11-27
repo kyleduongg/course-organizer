@@ -1,4 +1,4 @@
-"""Read-only allocation of verified, distinct homework versions."""
+"""Read-only allocation of verified, distinct academic material versions."""
 
 import os
 import re
@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from course_organizer.classifier import ClassificationResult, MaterialType
+from course_organizer.classifier import (
+    NUMBER_REQUIRED_TYPES,
+    ClassificationResult,
+    MaterialType,
+)
 from course_organizer.config import Config
 from course_organizer.duplicates import DuplicateEvidence, MatchKind
 from course_organizer.filesystem import FileIdentity, directory_fd, directory_identity
@@ -21,13 +25,17 @@ HOMEWORK_TYPES = frozenset({MaterialType.HOMEWORK, MaterialType.HOMEWORK_SOLUTIO
 
 
 @dataclass(frozen=True)
-class HomeworkFamily:
+class MaterialFamily:
     quarter: str
     course: str
     number: int
     material_type: MaterialType
     extension: str
     original_destination: Path
+
+    @property
+    def label(self) -> str:
+        return "homework" if self.material_type in HOMEWORK_TYPES else "material"
 
     def destination_for(self, version: int) -> Path:
         original = self.original_destination
@@ -36,18 +44,18 @@ class HomeworkFamily:
         return original.with_name(f"{original.stem}_v{version}{self.extension}")
 
 
-def homework_family(
+def material_family(
     classification: ClassificationResult, config: Config, proposal: NamingResult
-) -> HomeworkFamily | None:
+) -> MaterialFamily | None:
     kind = classification.material_type
     if (
-        kind not in HOMEWORK_TYPES
+        kind not in NUMBER_REQUIRED_TYPES
         or classification.course_code is None
         or classification.material_number is None
         or proposal.absolute_destination is None
     ):
         return None
-    return HomeworkFamily(
+    return MaterialFamily(
         config.active_quarter,
         classification.course_code,
         classification.material_number,
@@ -83,11 +91,12 @@ class VersionSource:
     path: Path
     identity: FileIdentity
     original_occupied: bool
+    scanned_inventory: VersionInventory | None = None
 
 
 @dataclass(frozen=True)
 class VersionDecision:
-    family: HomeworkFamily
+    family: MaterialFamily
     source: VersionSource
     status: VersionStatus
     explanation: str
@@ -101,7 +110,7 @@ class VersionDecision:
 
 @contextmanager
 def _inventory_directory(
-    family: HomeworkFamily, config: Config
+    family: MaterialFamily, config: Config
 ) -> Iterator[int | None]:
     directory = family.original_destination.parent
     if (
@@ -110,7 +119,7 @@ def _inventory_directory(
         or not directory.is_relative_to(config.destination)
         or config.configured_destination != config.destination
     ):
-        raise OSError("Unsafe configured homework directory.")
+        raise OSError(f"Unsafe configured {family.label} directory.")
     if not (
         all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
         and {os.open, os.stat} <= os.supports_dir_fd
@@ -118,7 +127,7 @@ def _inventory_directory(
         and os.stat in os.supports_follow_symlinks
     ):
         raise OSError(
-            "Safe homework version verification is unavailable on this platform."
+            f"Safe {family.label} version verification is unavailable on this platform."
         )
     with directory_fd(Path(directory.anchor)) as anchor:
         parent = anchor
@@ -147,7 +156,7 @@ def _inventory_directory(
 
 
 def _version_identities(
-    family: HomeworkFamily, parent: int
+    family: MaterialFamily, parent: int
 ) -> dict[int, tuple[Path, FileIdentity]]:
     original = family.original_destination
     pattern = re.compile(
@@ -162,20 +171,22 @@ def _version_identities(
         number = int(match[1]) if match[1] else 1
         path = original.with_name(name)
         if number in versions:
-            raise OSError(f"Case-insensitive homework version conflict: {path}")
+            raise OSError(f"Case-insensitive {family.label} version conflict: {path}")
         identity = FileIdentity.from_stat(
             os.stat(name, dir_fd=parent, follow_symlinks=False)
         )
         if not stat.S_ISREG(identity.mode):
-            raise OSError(f"Unsafe homework version occupant: {path}")
+            raise OSError(f"Unsafe {family.label} version occupant: {path}")
         versions[number] = (path, identity)
     if FileIdentity.from_stat(os.fstat(parent)) != before:
-        raise OSError("Homework directory changed while checking its entries.")
+        raise OSError(
+            f"{family.label.capitalize()} directory changed while checking its entries."
+        )
     return versions
 
 
 def verify_inventory(
-    family: HomeworkFamily,
+    family: MaterialFamily,
     config: Config,
     inventory: VersionInventory,
     *,
@@ -206,12 +217,14 @@ def verify_inventory(
                 return
     except OSError as exc:
         raise OSError(
-            f"Homework version inventory could not be verified. Scan again. {exc}"
+            f"{family.label.capitalize()} version inventory could not be verified. Scan again. {exc}"
         ) from exc
-    raise OSError("Homework version inventory changed. Scan again.")
+    raise OSError(f"{family.label.capitalize()} version inventory changed. Scan again.")
 
 
-def _inspect_inventory(family: HomeworkFamily, config: Config) -> VersionInventory:
+def snapshot_inventory(
+    family: MaterialFamily, config: Config, *, hash_contents: bool = False
+) -> VersionInventory:
     with _inventory_directory(family, config) as parent:
         if parent is None:
             return VersionInventory()
@@ -219,14 +232,19 @@ def _inspect_inventory(family: HomeworkFamily, config: Config) -> VersionInvento
         return VersionInventory(
             directory_identity(parent),
             tuple(
-                ExistingVersion(number, path, identity, hash_file(path, identity))
+                ExistingVersion(
+                    number,
+                    path,
+                    identity,
+                    hash_file(path, identity) if hash_contents else "",
+                )
                 for number, (path, identity) in sorted(existing.items())
             ),
         )
 
 
 def plan_family(
-    family: HomeworkFamily,
+    family: MaterialFamily,
     sources: list[VersionSource],
     config: Config,
     source_root: Path,
@@ -243,11 +261,27 @@ def plan_family(
     ]
     if not errors:
         try:
-            inventory = _inspect_inventory(family, config)
+            for source in ordered:
+                if source.scanned_inventory is not None:
+                    verify_inventory(family, config, source.scanned_inventory)
+            inventory = snapshot_inventory(family, config, hash_contents=True)
+            for source in ordered:
+                snapshot = source.scanned_inventory
+                if snapshot is not None and (
+                    snapshot.directory_identity != inventory.directory_identity
+                    and snapshot.directory_identity is not None
+                    or tuple((item.path, item.identity) for item in snapshot.versions)
+                    != tuple((item.path, item.identity) for item in inventory.versions)
+                ):
+                    raise OSError(
+                        "Version inventory changed since scanning. Scan again."
+                    )
             if any(source.original_occupied for source in ordered) and not any(
                 item.number == 1 for item in inventory.versions
             ):
-                raise OSError("The previously observed homework version 1 disappeared.")
+                raise OSError(
+                    f"The previously observed {family.label} version 1 disappeared."
+                )
         except OSError as exc:
             errors.append(str(exc))
 
@@ -272,7 +306,7 @@ def plan_family(
                 family,
                 source,
                 VersionStatus.ERROR,
-                f"Cannot verify homework versions. Scan again. {' '.join(errors)}",
+                f"Cannot verify {family.label} versions. Scan again. {' '.join(errors)}",
                 inventory,
                 verification_errors=tuple(errors),
             )
@@ -293,12 +327,12 @@ def plan_family(
                 (
                     MatchKind.DESTINATION,
                     tuple(existing_digests.get(digest, ())),
-                    "Identical content already present in an organized homework version.",
+                    f"Identical content already present in an organized {family.label} version.",
                 ),
                 (
                     MatchKind.SOURCE,
                     tuple(peer.path for peer in peers if peer != source),
-                    "Identical incoming homework content.",
+                    f"Identical incoming {family.label} content.",
                 ),
             ):
                 if paths:
@@ -312,7 +346,11 @@ def plan_family(
                             explanation,
                         )
                     )
-            if evidence:
+            if evidence and (
+                digest in existing_digests
+                or source != peers[0]
+                or family.material_type in HOMEWORK_TYPES
+            ):
                 decisions.append(
                     VersionDecision(
                         family,
@@ -333,22 +371,18 @@ def plan_family(
                         family,
                         source,
                         VersionStatus.CONFLICT,
-                        f"Homework version destination conflicts with another proposal: {destination}",
+                        f"{family.label.capitalize()} version destination conflicts with another proposal: {destination}",
                         inventory,
                         digest,
                     )
                 )
                 continue
             if next_version == 1:
-                explanation = (
-                    "Distinct homework content; using the standardized first version."
-                )
+                explanation = f"Distinct {family.label} content; using the standardized first version."
             elif existing_numbers:
-                explanation = f"Distinct homework revision; existing versions {existing_numbers}; allocated version {next_version}."
+                explanation = f"Distinct {family.label} revision; existing versions {existing_numbers}; allocated version {next_version}."
             else:
-                explanation = (
-                    f"Distinct homework revision; allocated version {next_version}."
-                )
+                explanation = f"Distinct {family.label} revision; allocated version {next_version}."
             decisions.append(
                 VersionDecision(
                     family,
@@ -359,6 +393,7 @@ def plan_family(
                     digest,
                     next_version,
                     destination,
+                    duplicate_evidence=tuple(evidence),
                 )
             )
             reserved.add(key)

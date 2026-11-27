@@ -24,6 +24,8 @@ from sklearn.preprocessing import normalize  # type: ignore[import-untyped]
 
 from course_organizer.content import (
     MAX_EXTRACTED_CHARACTERS,
+    MAX_METADATA_CHARACTERS,
+    DocumentFormat,
     ExtractionResult,
     ExtractionStatus,
 )
@@ -261,6 +263,64 @@ def _section_agreement(
     return votes
 
 
+def _title_references(
+    candidate: ExtractionResult,
+    profiles: Sequence[CourseProfile],
+    excluded_digest: str | None,
+) -> set[str]:
+    """Recognize a distinctive PDF title cited by separate course documents."""
+    metadata_title = (candidate.metadata.title or "")[:MAX_METADATA_CHARACTERS].strip()
+    front = (
+        candidate.text[:2048].splitlines()[:6]
+        if candidate.file_format is DocumentFormat.PDF
+        else []
+    )
+    titles: dict[tuple[str, ...], bool] = {}
+    for title in (metadata_title, *front):
+        words = tuple(re.findall(r"[^\W_]+", title.casefold()))
+        if 3 <= len(words) <= 18 and len(set(words) - _STOP_WORDS) >= 3:
+            titles.setdefault(words, title.strip() == metadata_title)
+    if not titles:
+        return set()
+    separator = r"[^\w]+"
+    alternatives = "|".join(
+        rf"(?P<title{index}>{separator.join(map(re.escape, words))})"
+        for index, words in enumerate(titles)
+    )
+    pattern = re.compile(rf"(?<!\w)(?:{alternatives})(?!\w)")
+    metadata_matches = {
+        f"title{index}"
+        for index, from_metadata in enumerate(titles.values())
+        if from_metadata
+    }
+    courses = set()
+    for profile in profiles:
+        citations = set()
+        for sample in profile.samples[:MAX_SAMPLES_PER_COURSE]:
+            digest = sample.content_identity.lower()
+            if (
+                digest == excluded_digest
+                or sample.relative_path.parts[0] == "Textbooks"
+            ):
+                continue
+            for line in sample.text[:MAX_CHARACTERS_PER_SAMPLE].splitlines():
+                if (match := pattern.search(line.casefold())) is None:
+                    continue
+                prefix = line[: match.start()].casefold().strip()
+                if re.search(
+                    r"\b(?:required (?:textbook|reading|text)|course textbook)\s*[:–—-]\s*$",
+                    prefix,
+                ):
+                    courses.add(profile.course_code)
+                if match.lastgroup in metadata_matches and (
+                    prefix or line[match.end() :].strip(" .\"'")
+                ):
+                    citations.add(digest)
+        if len(citations) >= 2:
+            courses.add(profile.course_code)
+    return courses
+
+
 def predict_course(
     candidate: ExtractionResult,
     profiles: Sequence[CourseProfile],
@@ -270,7 +330,8 @@ def predict_course(
     """Rank eligible profiles by cosine similarity and apply heuristic gates.
 
     Supply the active-quarter profiles from build_course_profiles. File paths
-    and metadata contribute no features. A single usable course can be scored,
+    and metadata contribute no vector features. Exact title citations can
+    corroborate a close comparison. A single usable course can be scored,
     but a recommendation requires a runner-up for comparison. A supplied digest
     also filters samples here in case they survive in prebuilt profiles.
     """
@@ -441,6 +502,14 @@ def predict_course(
             "Different candidate sections support different courses.",
         )
     if margin < MIN_MARGIN:
+        references = _title_references(
+            candidate, tuple(eligible_profiles.values()), candidate_content_identity
+        )
+        if references == {best.course_code} and set(votes) <= references:
+            return result(
+                PredictionStatus.RECOMMENDED,
+                "The leading course uniquely cites the document title.",
+            )
         if votes.count(best.course_code) >= 2:
             return result(
                 PredictionStatus.RECOMMENDED,

@@ -429,3 +429,32 @@ def test_section_fallback_discriminates_overlapping_courses():
         predict_course(unrelated, references).status
         is PredictionStatus.INSUFFICIENT_OVERLAP
     )
+
+
+def test_unique_required_textbook_citation_breaks_close_match():
+    common = " ".join(
+        "shared" + "".join(chars) for chars in product(ascii_lowercase[:18], repeat=2)
+    )
+    topic = "Isotonic monotonic calibration reliability binning probability"
+    rival = "Calibrated regression coefficient precision validation smoothing"
+    title = "Foundations of Probabilistic Calibration"
+    required = f"{topic}\nRequired textbook: {title}"
+    references = (profile(FIRST, common, required), profile(SECOND, common, rival))
+    candidate = replace(
+        extract(f"{common}\n\n{topic}"),
+        file_format=DocumentFormat.PDF,
+        metadata=DocumentMetadata(title=title),
+    )
+    result = predict_course(candidate, references)
+    assert result.margin is not None and 0 <= result.margin < similarity.MIN_MARGIN
+    assert result.recommended_course == FIRST
+    assert "cites" in result.explanation
+
+    no_title = replace(candidate, metadata=DocumentMetadata())
+    assert predict_course(no_title, references).status is PredictionStatus.AMBIGUOUS
+    excluded = predict_course(
+        candidate,
+        references,
+        candidate_content_identity=sha256(required.encode()).hexdigest(),
+    )
+    assert excluded.recommended_course is None

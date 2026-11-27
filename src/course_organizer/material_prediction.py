@@ -18,10 +18,12 @@ from course_organizer.classifier import (
     MAX_MATERIAL_NUMBER,
     NUMBER_REQUIRED_TYPES,
     MaterialType,
+    explicit_lecture_parts,
 )
 from course_organizer.content import (
     MAX_EXTRACTED_CHARACTERS,
     MAX_METADATA_CHARACTERS,
+    MAX_SAMPLED_PAGES,
     DocumentFormat,
     ExtractionResult,
     ExtractionStatus,
@@ -97,6 +99,11 @@ class MaterialPrediction:
     extraction: ExtractionCoverage
     explanation: str
     filename_number_ambiguous: bool = False
+    lecture_parts: tuple[int, ...] = ()
+
+    @property
+    def lecture_part(self) -> int | None:
+        return self.lecture_parts[0] if len(self.lecture_parts) == 1 else None
 
 
 # Longest compounds are consumed first. Compact names must be fully tokenizable
@@ -105,7 +112,20 @@ _LABELS = {
     "lecture": (MaterialType.LECTURE, ("lecture", "lec", "slides", "slide")),
     "homework": (
         MaterialType.HOMEWORK,
-        ("homework", "hw", "assignments", "assignment", "problemset", "ps"),
+        (
+            "homework",
+            "hw",
+            "assignments",
+            "assignment",
+            "asst",
+            "problemset",
+            "problemsets",
+            "pset",
+            "psets",
+            "ps",
+            "worksheet",
+            "worksheets",
+        ),
     ),
     "exam": (MaterialType.EXAM, ("exams", "exam", "midterms", "midterm", "final")),
     "transcript": (MaterialType.TRANSCRIPT, ("transcripts", "transcript")),
@@ -114,6 +134,7 @@ _LABELS = {
         MaterialType.STUDY_GUIDE,
         ("studyguide", "cheatsheet", "examprep", "exampreparation", "revisionguide"),
     ),
+    "handout": (MaterialType.HANDOUT, ("handout", "handouts", "lecturenotes")),
     "textbook": (MaterialType.TEXTBOOK, ("textbooks", "textbook")),
     "syllabus": (MaterialType.SYLLABUS, ("syllabus", "syllabi")),
     "project": (
@@ -126,7 +147,8 @@ _ALIASES = {
 }
 _ALIASES.update(
     dict.fromkeys(
-        ("solutions", "solution", "answerkey", "workedsolutions"), "solutions"
+        ("solutions", "solution", "answers", "answerkey", "workedsolutions"),
+        "solutions",
     )
 )
 _ALIASES.update(dict.fromkeys(("practice", "sample", "mock"), "practice"))
@@ -142,15 +164,76 @@ _DATE = re.compile(
     r"[0-9]{1,2}[ ._/-][0-9]{1,2}[ ._/-][0-9]{2,4})(?![0-9])"
 )
 _COMPOUNDS = re.compile(
-    r"\b(study[ _-]+guide|cheat[ _-]+sheet|problem[ _-]+set|answer[ _-]+key|"
+    r"\b(lecture[ _-]+notes|study[ _-]+guide|cheat[ _-]+sheet|problem[ _-]+sets?|answer[ _-]+key|"
     r"worked[ _-]+solutions|project[ _-]+(?:proposal|report)|revision[ _-]+guide|"
     r"flash[ _-]+cards?)\b"
 )
 _TITLE_PREFIX = re.compile(
-    r"^(?:course (?=syllabus\b)|((?:solutions|answer key) )(?:to|for) )"
+    r"^(?:course (?=syllabus\b)|((?:solutions|answers|answer key))\s*(?::\s*|(?:to|for)\s+))"
 )
 _SUBTITLE = re.compile(r":(?!\s*#?[0-9])|\s+[–—-]\s+(?!\s*[0-9])")
 _NUMBER_JOINER = re.compile(r"(?<=[0-9])[ _-]+(?:and|or|to)[ _-]+(?=[0-9])")
+
+
+_WORD_NUMBERS = [
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+]
+_ROMAN_NUMBERS = [
+    "i",
+    "ii",
+    "iii",
+    "iv",
+    "v",
+    "vi",
+    "vii",
+    "viii",
+    "ix",
+    "x",
+    "xi",
+    "xii",
+    "xiii",
+    "xiv",
+    "xv",
+    "xvi",
+    "xvii",
+    "xviii",
+    "xix",
+    "xx",
+]
+_SPELLED_NUMBERS = {
+    word: str(number)
+    for words in (_WORD_NUMBERS, _ROMAN_NUMBERS)
+    for number, word in enumerate(words, 1)
+}
+_NUMBER_MARKERS = {"lecture", "homework", "exam", "transcript"}
+
+
+def _number_tokens(tokens: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        _SPELLED_NUMBERS.get(token, token)
+        if index and _ALIASES.get(tokens[index - 1]) in _NUMBER_MARKERS
+        else token
+        for index, token in enumerate(tokens)
+    )
 
 
 def _compact_tokens(value: str) -> list[str]:
@@ -184,7 +267,7 @@ def _filename_tokens(stem: str) -> tuple[str, ...]:
                         parts = []
         # Preserve unknown tokens as number boundaries.
         tokens.extend(parts if parts else [word])
-    return tuple(tokens)
+    return _number_tokens(tuple(tokens))
 
 
 def _heading_tokens(value: str, *, exact: bool = False) -> tuple[str, ...]:
@@ -203,17 +286,42 @@ def _heading_tokens(value: str, *, exact: bool = False) -> tuple[str, ...]:
         value,
     )
     value = re.sub(r"\b(?:midterm|final)\s+exam\b", "exam", value)
-    value = re.sub(r"\bno\.?\s+(?=#?\d)", "", value)
-    value = _TITLE_PREFIX.sub(r"\1", value)
+    value = re.sub(r"\b(?:no\.?|number)\s+(?=#?\w)", "", value)
+    value = re.sub(
+        r"(?<=\d)\s+(?:v(?:ersion)?|rev(?:ision)?|page)\.?\s*\d+\s*$", "", value
+    )
+    value = _TITLE_PREFIX.sub(r"\1 ", value).lstrip()
+    value = re.sub(
+        r"^(?:exam review|review for)\s+(?=(?:exam|midterm|final)\b)",
+        "study guide ",
+        value,
+    )
     value = _COMPOUNDS.sub(lambda match: re.sub(r"[ _-]", "", match[0]), value)
     # A title may have a delimited subtitle. Preserve an explicit number
     # following a colon, including when the colon introduces that number.
+    value = re.sub(
+        r"^([a-z]+)\s*:\s*([a-z]+)\b",
+        lambda match: (
+            f"{match[1]} {_SPELLED_NUMBERS[match[2]]}"
+            if _ALIASES.get(match[1]) in _NUMBER_MARKERS
+            and match[2] in _SPELLED_NUMBERS
+            else match[0]
+        ),
+        value,
+    )
     titles = _SUBTITLE.split(value, maxsplit=1)
     parts = tuple(re.findall(r"[^\W_]+", titles[0]))
     if parts and _COURSE_PREFIX.fullmatch(parts[0]):
         parts = parts[1:]
     if not parts or parts[0] not in _ALIASES:
         return ()
+    if (
+        len(parts) == 3
+        and _ALIASES.get(parts[0]) in {"homework", "exam"}
+        and _ALIASES.get(parts[1]) == "solutions"
+    ):
+        parts = (parts[0], parts[2], parts[1])
+    parts = _number_tokens(parts)
     if len(titles) == 2:
         qualifier = titles[1].strip(" *")
         if _ALIASES.get(qualifier) in {
@@ -261,6 +369,7 @@ def _labels(tokens: tuple[str, ...]) -> tuple[_Label, ...]:
         "syllabus",
         "textbook",
         "project",
+        "handout",
         "transcript",
     }
     if "exam" in main and "prep" in roles:
@@ -321,8 +430,22 @@ def _add_labels(
         strong = any(
             label.material_type is kind and label.strong_filename for label in labels
         )
-        authoritative = source is EvidenceSource.HEADING and any(
+        authoritative = source in {
+            EvidenceSource.HEADING,
+            EvidenceSource.METADATA,
+        } and any(
             label.material_type is kind and label.number is not None for label in labels
+        )
+        authoritative |= source is EvidenceSource.HEADING and (
+            kind
+            in {
+                MaterialType.HANDOUT,
+                MaterialType.EXAM,
+                MaterialType.PRACTICE_EXAM,
+                MaterialType.EXAM_SOLUTIONS,
+                MaterialType.HOMEWORK_SOLUTIONS,
+                MaterialType.STUDY_GUIDE,
+            }
         )
         weight = (
             MIN_SCORE
@@ -524,16 +647,17 @@ def _structure(
         add(MaterialType.LECTURE, 2, "Both lecture objectives and recap sections")
 
     exam_conditions = groups(
-        r"\b(?:time limit\b|duration\s*:|minutes allowed\b|time allowed\b|closed.book\b|no notes\b)",
+        r"\b(?:time limit\b|duration\s*:|minutes allowed\b|time allowed\b|closed.book\b|no notes\b|\d+ minutes to complete\b)",
+        r"\b(?:do not (?:open|turn) (?:this|the) (?:exam|page|booklet)|until (?:instructed|told) to begin|no (?:electronic devices|outside materials))\b",
         r"\b(?:total points\b|show (?:all )?your work\b|student name\s*:|write your name\b)",
     )
     submission = groups(
         r"\b(?:due date\b|due\s*:)",
-        r"\b(?:submission instructions\b|submit (?:your|by|on)\b)",
+        r"\b(?:submission instructions\b|submit (?:your|by|on)\b|upload (?:your|a single)\b)",
     )
     academic_tasks = (
         submission + groups(r"^(?:problem|exercise)\s+\d+\b")
-        if submission or labeled(MaterialType.HOMEWORK)
+        if submission or labeled(MaterialType.HOMEWORK) and not exam_conditions
         else 0
     )
     answers = sum(bool(_ANSWER.match(line)) for line in lines)
@@ -601,6 +725,45 @@ def _rank(
     )
 
 
+def _page_heading(
+    page_lines: list[str], index: int, *, allow_description: bool = False
+) -> tuple[str, ...]:
+    line = page_lines[index]
+    tokens = _heading_tokens(line, exact=True)
+    if not tokens and allow_description:
+        descriptive = _heading_tokens(line)
+        if not any(
+            label.number is not None for label in _labels(descriptive)
+        ) or re.search(r"(?<!\w)\d{1,3}\s+[A-Z][^.!?]*$", line):
+            tokens = descriptive
+    following = page_lines[index + 1] if index + 1 < len(page_lines) else ""
+    following_number = re.fullmatch(
+        r"(?:no\.?\s*|number\s+)?#?([a-z]+|[0-9]{1,3})[.:]?",
+        following.lower(),
+    )
+    qualifier_index = index + 1
+    if following_number and any(
+        label.material_type in NUMBER_REQUIRED_TYPES and label.number is None
+        for label in _labels(tokens)
+    ):
+        joined = _heading_tokens(f"{line} {following_number[1]}", exact=True)
+        if joined and any(label.number is not None for label in _labels(joined)):
+            tokens = joined
+            qualifier_index += 1
+    if tokens and qualifier_index < len(page_lines):
+        qualifier = _heading_tokens(page_lines[qualifier_index], exact=True)
+        if len(qualifier) == 1 and _ALIASES.get(qualifier[0]) in {
+            "solutions",
+            "practice",
+            "prep",
+            "flashcards",
+            "guide",
+            "transcript",
+        }:
+            tokens += qualifier
+    return tokens
+
+
 def predict_material(
     filename: str | Path, extraction: ExtractionResult | None = None
 ) -> MaterialPrediction:
@@ -611,7 +774,11 @@ def predict_material(
     """
     stem = Path(str(filename).replace("\\", "/")).stem
     tokens = _filename_tokens(stem) if len(stem) <= MAX_FILENAME_CHARACTERS else ()
-    filename_labels = _labels(tokens)
+    filename_labels = tuple(
+        label
+        for label in _labels(tokens)
+        if label.material_type is not MaterialType.HANDOUT or "lecturenotes" in tokens
+    )
     filename_number_ambiguous = any(
         _ALIASES.get(marker) in {"lecture", "homework", "exam", "transcript"}
         and (
@@ -636,6 +803,7 @@ def predict_material(
 
     heading_types: set[MaterialType] = set()
     numbered_document_types: set[MaterialType] = set()
+    part_headings: list[str] = []
     if extraction and extraction.status in {
         ExtractionStatus.SUCCESS,
         ExtractionStatus.NO_TEXT,
@@ -663,26 +831,23 @@ def predict_material(
             zip(starts, ends, strict=True), MAX_INTRODUCTORY_PAGES
         ):
             page_lines = clean_lines(text[start:end], headings=True)[:title_lines]
-            for index, (line, following) in enumerate(
-                itertools.pairwise([*page_lines, ""])
+            part_headings.extend(
+                value for value in page_lines[:3] if _heading_tokens(value, exact=True)
+            )
+            if len(page_lines) >= 2 and re.fullmatch(
+                r"(?:part|pt)\.?\s*[0-9]{1,3}", page_lines[1], re.IGNORECASE
             ):
-                if _SLIDE.match(line):
-                    continue
-                tokens = _heading_tokens(line, exact=True)
-                if not tokens and not heading_tokens:
-                    descriptive = _heading_tokens(line)
-                    if not any(
-                        label.number is not None for label in _labels(descriptive)
-                    ) or re.search(r"(?<!\w)\d{1,3}\s+[A-Z][^.!?]*$", line):
-                        tokens = descriptive
-                if re.match(r"^#?\d{1,3}\b", following) and any(
-                    label.material_type in NUMBER_REQUIRED_TYPES
-                    and label.number is None
-                    for label in _labels(tokens)
+                part_headings.append(" ".join(page_lines[:2]))
+            for index, line in enumerate(page_lines):
+                if (
+                    _SLIDE.match(line)
+                    or _QUESTION.match(line)
+                    or _NUMBERED_ITEM.match(line)
                 ):
-                    tokens = (
-                        _heading_tokens(f"{line} {following}", exact=True) or tokens
-                    )
+                    break
+                tokens = _page_heading(
+                    page_lines, index, allow_description=not heading_tokens
+                )
                 if tokens:
                     heading_tokens.append(tokens)
                     if start and index == 0:
@@ -693,22 +858,43 @@ def predict_material(
                         )
 
         primary = heading_tokens[0] if heading_tokens else ()
-        if (
-            len(heading_tokens) > 1
-            and len(heading_tokens[1]) == 1
-            and _ALIASES.get(heading_tokens[1][0])
-            in {"solutions", "practice", "prep", "flashcards", "guide", "transcript"}
-        ):
-            primary += heading_tokens[1]
         heading_labels = _labels(primary)
         heading_types = {label.material_type for label in heading_labels}
+        # Inspect explicit section headings beyond the title window, plus the
+        # first line of later sampled PDF pages when the first pass is incomplete.
         if heading_types & (NUMBER_REQUIRED_TYPES | {MaterialType.FLASHCARDS}):
             heading_tokens.extend(
-                _heading_tokens(line, exact=True)
-                for line in clean_lines(text, headings=True)
-                if any(character.isdecimal() for character in line)
-                and not _SLIDE.match(line)
+                _heading_tokens(raw, exact=True)
+                for line in text.splitlines()
+                if (raw := line.strip()).startswith("#")
+                and len(raw) <= MAX_LINE_CHARACTERS
             )
+        if not heading_types or not any(
+            label.number is not None for label in heading_labels
+        ):
+            late_titles = []
+            for start, end in itertools.islice(
+                zip(starts, ends, strict=True),
+                MAX_INTRODUCTORY_PAGES,
+                MAX_SAMPLED_PAGES,
+            ):
+                later = clean_lines(text[start:end], headings=True)[:3]
+                if later:
+                    found = _page_heading(later, 0)
+                    part_headings.append(later[0])
+                    if found and (
+                        not heading_types
+                        or any(
+                            label.material_type in heading_types
+                            for label in _labels(found)
+                        )
+                    ):
+                        late_titles.append(found)
+            if late_titles and all(title == late_titles[0] for title in late_titles):
+                late_labels = _labels(late_titles[0])
+                if any(label.number is not None for label in late_labels):
+                    heading_labels = late_labels
+                    heading_types = {label.material_type for label in heading_labels}
         for tokens in heading_tokens:
             for label in _labels(tokens):
                 if label.material_type in heading_types and label.number is not None:
@@ -718,11 +904,22 @@ def predict_material(
                         )
                     )
         _add_labels(heading_labels, EvidenceSource.HEADING, evidence, numbers)
-        metadata_labels = _labels(
-            _heading_tokens((extraction.metadata.title or "")[:MAX_METADATA_CHARACTERS])
-            or _heading_tokens(
-                (extraction.metadata.subject or "")[:MAX_METADATA_CHARACTERS]
+        metadata_title, metadata_subject = (
+            _labels(_heading_tokens((value or "")[:MAX_METADATA_CHARACTERS]))
+            for value in (extraction.metadata.title, extraction.metadata.subject)
+        )
+        metadata_labels = metadata_title or metadata_subject
+        if metadata_title:
+            kinds = {label.material_type for label in metadata_title}
+            metadata_labels += tuple(
+                label
+                for label in metadata_subject
+                if label.material_type in kinds and label.number is not None
             )
+        part_headings.extend(
+            (value or "")[:MAX_METADATA_CHARACTERS]
+            for value in (extraction.metadata.title, extraction.metadata.subject)
+            if _heading_tokens((value or "")[:MAX_METADATA_CHARACTERS], exact=True)
         )
         numbered_document_types.update(
             label.material_type
@@ -738,6 +935,15 @@ def predict_material(
         for candidate in document
         if candidate.score >= MIN_SCORE
     }
+    if numbered_document_types or len(document_types) == 1:
+        # An unnumbered generic label in a download name is weak evidence
+        # against a self-identifying document.
+        filename_labels = tuple(
+            label
+            for label in filename_labels
+            if label.strong_filename
+            or label.material_type in (document_types | numbered_document_types)
+        )
     _add_labels(filename_labels, EvidenceSource.FILENAME, evidence, numbers)
     filename_types = {label.material_type for label in filename_labels}
     document_claims = (document_types or heading_types) | numbered_document_types
@@ -786,6 +992,15 @@ def predict_material(
         kind: MaterialType | None = None,
         number: int | None = None,
     ) -> MaterialPrediction:
+        parts = (
+            {
+                part
+                for value in (stem, *part_headings)
+                for part in explicit_lecture_parts(value, number)
+            }
+            if kind in {MaterialType.LECTURE, MaterialType.TRANSCRIPT}
+            else set()
+        )
         return MaterialPrediction(
             status,
             kind,
@@ -796,6 +1011,7 @@ def predict_material(
             coverage,
             explanation,
             filename_number_ambiguous,
+            tuple(sorted(parts)),
         )
 
     if type_conflict:

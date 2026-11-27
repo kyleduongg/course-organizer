@@ -23,11 +23,11 @@ from course_organizer.naming import LECTURE_PREFIX, LECTURES_DIRECTORY
 
 MAX_COURSES_PER_BUILD = 12
 MAX_ENTRIES_PER_CATEGORY = 256
-MAX_DOCUMENTS_INSPECTED_PER_COURSE = 24
-MAX_SAMPLES_PER_COURSE = 8
+MAX_DOCUMENTS_INSPECTED_PER_COURSE = 36
+MAX_SAMPLES_PER_COURSE = 16
 MAX_CHARACTERS_PER_SAMPLE = 12_000
 MAX_CHARACTERS_PER_COURSE = MAX_SAMPLES_PER_COURSE * MAX_CHARACTERS_PER_SAMPLE
-MAX_INPUT_BYTES_PER_COURSE = 32 * 1024 * 1024
+MAX_INPUT_BYTES_PER_COURSE = 96 * 1024 * 1024
 MIN_DOCUMENTS = 2
 MIN_NONSPACE_CHARACTERS = 200
 
@@ -38,6 +38,7 @@ _LAYOUT = (
     ("Homework", "Homework"),
     ("Textbooks", None),
     ("StudyGuides", None),
+    ("Handouts", None),
     ("Exams", "Exam"),
     ("Projects", None),
     ("Flashcards", None),
@@ -91,6 +92,7 @@ class ProfileCoverage:
     input_bytes_budgeted: int = 0
     failures: tuple[tuple[ExtractionStatus, int], ...] = ()
     limitations: tuple[ProfileLimitation, ...] = ()
+    redundant_lectures_excluded: int = 0
 
 
 @dataclass(frozen=True)
@@ -165,14 +167,35 @@ class _Discovery:
             self.limitations.add(ProfileLimitation.DISCOVERY_ERROR)
             return []
 
-        documents = []
-        for name in names:
-            if re.fullmatch(rf"{prefix}(?:0[1-9]|[1-9][0-9]+)", name):
-                if not self.remaining:
-                    self.limitations.add(ProfileLimitation.DISCOVERY_LIMIT)
-                    break
-                documents.extend(self.documents(root, relative / name))
-        return documents
+        numbered = sorted(
+            (
+                name
+                for name in names
+                if re.fullmatch(rf"{prefix}(?:0[1-9]|[1-9][0-9]+)", name)
+            ),
+            key=lambda name: int(name[len(prefix) :]),
+        )
+        # Start at both ends of the course, then bisect the gaps. Take one
+        # document per number before returning for transcripts or revisions.
+        order = list(dict.fromkeys((0, len(numbered) - 1))) if numbered else []
+        intervals = [(0, len(numbered) - 1)]
+        for left, right in intervals:
+            if right - left > 1:
+                middle = (left + right) // 2
+                order.append(middle)
+                intervals.extend(((left, middle), (middle, right)))
+        groups = []
+        for index in order:
+            if not self.remaining:
+                self.limitations.add(ProfileLimitation.DISCOVERY_LIMIT)
+                break
+            groups.append(self.documents(root, relative / numbered[index]))
+        return [
+            document
+            for row in zip_longest(*groups)
+            for document in row
+            if document is not None
+        ]
 
 
 def _profile_status(
@@ -248,7 +271,8 @@ def _build_course(
     seen: set[str] = set()
     failures: Counter[ExtractionStatus] = Counter()
     samples: list[DocumentSample] = []
-    inspected = duplicates = excluded = budgeted = 0
+    inspected = duplicates = excluded = budgeted = redundant = 0
+    lecture_topics: list[set[str]] = []
     ordered = (document for row in zip_longest(*groups) for document in row)
     for document in ordered:
         if document is None:
@@ -293,6 +317,15 @@ def _build_course(
             failures[result.status] += 1
             continue
         seen.add(digest)
+        if document.relative_path.parts[0] == LECTURES_DIRECTORY:
+            topic = set(re.findall(r"[^\W\d_]{3,}", result.text.casefold()))
+            if len(topic) >= 20 and any(
+                len(topic & other) >= 0.9 * len(topic | other)
+                for other in lecture_topics
+            ):
+                redundant += 1
+                continue
+            lecture_topics.append(topic)
         samples.append(
             DocumentSample(
                 document.relative_path,
@@ -316,6 +349,7 @@ def _build_course(
         input_bytes_budgeted=budgeted,
         failures=tuple(sorted(failures.items())),
         limitations=tuple(sorted(limitations)),
+        redundant_lectures_excluded=redundant,
     )
     status, explanation = _profile_status(samples, coverage)
     return CourseProfile(course, quarter, status, tuple(samples), coverage, explanation)
